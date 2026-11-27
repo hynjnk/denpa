@@ -87,6 +87,11 @@ public class TunerPoolTests
 
         public bool Tuned => true;
 
+        /// <summary>次の利用者に渡す前に読まなかったぶんを捨てた回数 (<see cref="ITuneDevice.DiscardBuffered"/>)</summary>
+        public int DiscardCalls;
+
+        public void DiscardBuffered() => Interlocked.Increment(ref DiscardCalls);
+
         public void Dispose()
         {
             if (Volatile.Read(ref _busy) > 0) Interlocked.Increment(ref ClosedWhileBusy);
@@ -204,6 +209,33 @@ public class TunerPoolTests
             await Assert.That(a.ClosedWhileBusy).IsEqualTo(0);
             await Assert.That(a.UsedAfterClose).IsEqualTo(0);
             await Assert.That(await Drain(sink, cancel)).IsEqualTo("チューナーの設定が変わりました");
+        }
+        finally
+        {
+            rig.Pool.CloseAll();
+        }
+    }
+
+    [Test]
+    public async Task 余韻の同じ選局を次の利用者に渡す前に読まなかったぶんを捨てる(CancellationToken cancel)
+    {
+        await Task.Yield();
+        var rig = new Rig([Spec("A", "fake:a")], TimeSpan.Zero, TimeSpan.FromMilliseconds(10));
+        try
+        {
+            var first = rig.Pool.Open("GR", "T27", 3, "epg T27");
+            await FirstChunk(first, cancel);
+            first.Leave();
+
+            // 余韻が切れて選局が離れてから、同じチャンネルを開く
+            await Task.Delay(TunerPool.Linger + TimeSpan.FromMilliseconds(500), cancel);
+            var second = rig.Pool.Open("GR", "T27", 3, "logo GR/T27");
+            await FirstChunk(second, cancel);
+
+            // 出口は選局のときのままなので、次の利用者のために読み残しを捨てる
+            var device = rig.Opened("fake:a").Single();
+            await Assert.That(device.DiscardCalls).IsEqualTo(1);
+            second.Leave();
         }
         finally
         {

@@ -51,6 +51,14 @@ public interface ITuneDevice : IDisposable
     bool Tuned { get; }
 
     /// <summary>
+    /// **同じ選局のまま次の利用者に渡すとき、前の利用者が読まなかった TS を捨てる。**
+    /// 出口が Pipe の機材は、読む側が止まってから溜まったぶん (最大 8 MB。地上波で 4 秒ほど) を持つ。
+    /// そのまま次に読ませると、前の利用者のころの TS から流し始め、その間に来た TS は出口で捨てられる。
+    /// **選局し直したときは呼ばない** (新しい出口に前の利用者のパケットは無い)。既定は何もしない
+    /// </summary>
+    void DiscardBuffered() { }
+
+    /// <summary>
     /// いま受けているチャンネルの受信の状態と C/N。受けていない・測れない機材は null。
     /// **読むだけで、受信中の TS を乱さないこと** (TunerPool が使用中のチューナーを <see cref="TunerSignal.Every"/> ごとに呼ぶ。選局し直している最中は呼ばない)
     /// </summary>
@@ -272,6 +280,12 @@ internal sealed unsafe class DeviceStream(SafeFileHandle handle, Func<string?>? 
     /// <summary>読み出し側そのもの。**リングバッファの大きさはここに設定する** (<c>DvbTuner.StartFilter</c>)</summary>
     public SafeFileHandle Handle => handle;
 
+    /// <summary>
+    /// **読む側を始める前に、まだ読んでいないぶんを捨てる。** 同じ選局を次の利用者に渡すとき、前の利用者のころに
+    /// 溜まった TS から流し始めないため (<see cref="ITuneDevice.DiscardBuffered"/>)。Pipe でない (fd から直に読む) 機材は何もしない
+    /// </summary>
+    public void DiscardBuffered() => _piped?.Discard();
+
     /// <summary>この間隔で、止める印が立っていないか確かめる</summary>
     private const int WakeMs = 200;
 
@@ -406,6 +420,34 @@ internal sealed unsafe class DeviceStream(SafeFileHandle handle, Func<string?>? 
                     _reader.AdvanceTo(buffer.GetPosition(count));
                     return count;
                 }
+            }
+            finally
+            {
+                _gate.Exit();
+            }
+        }
+
+        /// <summary>
+        /// **まだ読んでいないぶんを捨てる。** 前の利用者の読み出しが残っていれば、それが抜けるまで待つ
+        /// (止める印は立っているので、最長でも <see cref="WakeMs"/> ごとに抜ける)。読み出しの途中なら、
+        /// その読みを打ち切ってから捨てる
+        /// </summary>
+        public void Discard()
+        {
+            var taken = false;
+            for (var tries = 0; tries < 10 && !(taken = _gate.TryEnter(WakeMs)); tries++) { }
+            if (!taken) return;
+            try
+            {
+                if (_waiting)
+                {
+                    _reader.CancelPendingRead();
+                    if (!WaitPending()) return;
+                    _reader.AdvanceTo(_pending.GetAwaiter().GetResult().Buffer.End);
+                    _waiting = false;
+                }
+                // いま溜まっているぶんだけを捨てる (捨てている間に届いた新しいぶんは次の利用者のもの)
+                if (_reader.TryRead(out var result)) _reader.AdvanceTo(result.Buffer.End);
             }
             finally
             {

@@ -251,6 +251,9 @@ internal sealed class It930xTsOutput
 
     public DeviceStream Output { get; }
 
+    /// <summary>次の利用者に渡す前に、読む側がまだ読んでいないぶんを捨てる (<see cref="ITuneDevice.DiscardBuffered"/>)</summary>
+    public void DiscardBuffered() => Output.DiscardBuffered();
+
     /// <summary>欠けを数える処理 (<see cref="WatchLoss"/>)。書くのは呼んだスレッド、読むのは <see cref="It930xTsDemux"/> のスレッド</summary>
     private It930xTsLoss? _loss;
 

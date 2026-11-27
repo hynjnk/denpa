@@ -1656,6 +1656,15 @@ public sealed class It930xTuner : ITuneDevice
         }
     }
 
+    /// <summary>
+    /// 同じ選局のまま次の利用者に渡すとき、前の利用者が読まなかった TS を捨てる (<see cref="ITuneDevice.DiscardBuffered"/>)。
+    /// **出口は選局のときだけ作り直すので、選局し直さないと同じ Pipe に前の利用者のころの TS が残る**
+    /// </summary>
+    public void DiscardBuffered()
+    {
+        lock (_gate) _output?.DiscardBuffered();
+    }
+
     /// <summary>どの方式も受け付ける。受信機が受けられない方式は、<see cref="Tune"/> が機種の表で機材に触る前に断る</summary>
     public bool Accepts(ChannelTable.Tuning tuning) => true;
 

@@ -577,6 +577,23 @@ public class It930xTsTests
     }
 
     [Test]
+    public async Task 次の利用者に渡す前に読まなかったぶんを捨てる()
+    {
+        var pipe = SmallPipe();
+        var output = new It930xTsOutput(pipe);
+        for (var i = 0; i < 3; i++) output.Write(Packet(0, i));
+        output.Commit();
+        output.DiscardBuffered();
+        output.Write(Packet(0, 3));
+        output.Commit();
+        // 捨てたあとは、次に詰めた 1 パケットだけが残る
+        await Assert.That(pipe.Reader.TryRead(out var result)).IsTrue();
+        var bytes = System.Buffers.BuffersExtensions.ToArray(result.Buffer);
+        pipe.Reader.AdvanceTo(result.Buffer.End);
+        await Assert.That(bytes).IsEquivalentTo(Packet(0, 3));
+    }
+
+    [Test]
     public async Task 読む側が閉じたら詰めるのをやめる()
     {
         var pipe = SmallPipe();
