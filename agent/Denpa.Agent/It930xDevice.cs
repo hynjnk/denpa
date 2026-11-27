@@ -317,6 +317,7 @@ public sealed class It930xDevice
 
     private static readonly Lock Registry = new();
     private static readonly Dictionary<string, It930xDevice> Devices = [];
+    private static readonly HashSet<string> ExperimentalFailures = [];
 
     /// <summary>
     /// プロセスが終わるとき (SIGTERM で終わる <c>--tune</c> などの CLI も) と、捕まえていない例外でプロセスが落ちるときに機材を閉じる。
@@ -424,6 +425,7 @@ public sealed class It930xDevice
     public string Port { get; }
     public It930xModel Model { get; }
     public It930xBridge Bridge { get; }
+    internal bool ExperimentalNullFilter { get; private set; }
 
     /// <summary>開くのにかかった時間 (ファームウェアの起動から電源を入れるまで)</summary>
     public long OpenMs { get; private set; }
@@ -512,7 +514,8 @@ public sealed class It930xDevice
         var model = It930x.Identify(port) ?? throw new IOException($"USB のポート {port} に {It930x.Model} が見当たりません");
         return (It930x.OpenUsb(port, model), model);
     }, Thread.Sleep, () => Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency, () => It930xFirmware.Code,
-        link: () => It930x.Partner(port) is { } other ? Acquire(other) : null);
+        link: () => It930x.Partner(port) is { } other ? Acquire(other) : null,
+        experimentalPort: Environment.GetEnvironmentVariable("DENPA_IT930X_NULL_FILTER_PORT"));
 
     /// <param name="open">USB を開いて機種と一緒に返す。テストは偽の機材を返す</param>
     /// <param name="firmware">確かめたファームウェア (<see cref="It930xFirmware.Code"/>)</param>
@@ -520,11 +523,12 @@ public sealed class It930xDevice
     /// <param name="link">Q3 のもう片方の側の機材を取る (見つからなければ null を返す)。Q3 でない機種では呼ばない</param>
     internal static It930xDevice Acquire(
         string port, Func<(IUsbDevice Usb, It930xModel Model)> open, Action<int> sleep, Func<long> nowMs, Func<byte[]> firmware, Action? waiting = null,
-        Func<It930xDevice?>? link = null)
+        Func<It930xDevice?>? link = null, string? experimentalPort = null)
     {
         waiting?.Invoke();
         lock (Registry)
         {
+            if (ExperimentalFailures.Contains(port)) throw new IOException($"実験の状態が不明な USB ポート {port} は、このプロセスでは開き直しません");
             // 止めるときに閉じたあとは開かない (Shutdown)。開くと、プロセスが終わるときに入力を開けたまま読み出しが止まる
             if (_stopped?.Invoke(port) == true) throw new IOException($"エージェントを止めているので、{It930x.Model} ({port}) を開きません");
             if (Devices.TryGetValue(port, out var device))
@@ -539,8 +543,9 @@ public sealed class It930xDevice
                 // 抜けたなどで使えなくなったもの。閉じてから開き直す (同じ USB を 2 つ開かない)
                 Devices.Remove(port);
                 device.Close();
+                if (ExperimentalFailures.Contains(port)) throw new IOException($"実験の状態が不明な USB ポート {port} は、このプロセスでは開き直しません");
             }
-            device = Open(port, open, sleep, nowMs, firmware, link);
+            device = Open(port, open, sleep, nowMs, firmware, link, port == experimentalPort);
             device._users = 1;
             Devices[port] = device;
             return device;
@@ -552,7 +557,8 @@ public sealed class It930xDevice
     /// REBOOT で USB がつなぎ直されたときは、機材が戻るのを待って 1 回だけ開き直す
     /// </summary>
     private static It930xDevice Open(
-        string port, Func<(IUsbDevice Usb, It930xModel Model)> open, Action<int> sleep, Func<long> nowMs, Func<byte[]> firmware, Func<It930xDevice?>? link)
+        string port, Func<(IUsbDevice Usb, It930xModel Model)> open, Action<int> sleep, Func<long> nowMs, Func<byte[]> firmware, Func<It930xDevice?>? link,
+        bool experimental)
     {
         byte[] code;
         try
@@ -567,6 +573,8 @@ public sealed class It930xDevice
         var (usb, model) = open();
         try
         {
+            if (experimental && (model.Vendor != 0x0511 || model.Product != 0x024E))
+                throw new IOException($"NULL PID の実験は PX-MLT5PE だけです ({model.Name})");
             var bridge = new It930xBridge(usb, sleep);
             It930xBoot boot;
             // 開いたときに前のファームウェアが動いていたか (REBOOT した)。REBOOT で USB がつなぎ直されたときは、開き直したあとの起動では動いていないと読むので、ここで覚える
@@ -585,6 +593,7 @@ public sealed class It930xDevice
                 rebooted = true;
             }
             var device = new It930xDevice(port, model, usb, bridge, sleep, nowMs, link);
+            device.ExperimentalNullFilter = experimental;
             device.Setup(rebooted);
             device.OpenMs = started.ElapsedMilliseconds;
             Log.Write($"[{device.Label}] 開きました (ファームウェア {It930xBoot.Format(boot.Version)}{(rebooted ? "、REBOOT した" : "")}、{device.OpenMs} ms)");
@@ -612,15 +621,34 @@ public sealed class It930xDevice
         // 受信機の TS 入力はどれもシリアル (IT930x の仕様書 5・6.1)。同期バイトが 0 の入力は使わないので、開けない (IT930x の仕様書 5)
         Bridge.ConfigureTs(new bool[It930xBridge.TsInputs], Model.SyncBytes);
         RecoverOverflow(rebooted);
-        if (Model.PowerWhileOpen) Power(true);
+        if (ExperimentalNullFilter)
+        {
+            Log.Write($"[{Label}] 実験: NULL PID のフィルターを設定します。機材の状態と効果は未確認です");
+            try
+            {
+                Bridge.ConfigureExperimentalNullFilter();
+            }
+            catch
+            {
+                ExperimentalFailures.Add(Port);
+                Log.Fault($"[{Label}] 実験の設定に失敗しました。入力を開かずに閉じます。フィルターの状態は不明です");
+                throw;
+            }
+        }
         try
         {
+            if (Model.PowerWhileOpen) Power(true);
             StartStream();
         }
         catch
         {
             // 開くのに失敗した機材は呼ぶ側が USB を閉じるので、その前に読み出しを止める
             StopReader();
+            if (ExperimentalNullFilter)
+            {
+                ExperimentalFailures.Add(Port);
+                Log.Fault($"[{Label}] 実験の設定後に開けませんでした。フィルターの状態は不明です");
+            }
             throw;
         }
     }
@@ -1034,6 +1062,11 @@ public sealed class It930xDevice
             _readerRunning = true;
             _readerOpened.Set();
             var buffer = new byte[It930xBridge.TsRequestSize];
+            var diagnostics = Environment.GetEnvironmentVariable("DENPA_IT930X_DIAGNOSTICS") == "1";
+            var diagnosticNext = Environment.TickCount64 + 10_000;
+            var diagnosticAt = Environment.TickCount64;
+            var diagnosticPackets = diagnostics ? new long[_demux.Packets.Count] : null;
+            long skipped = 0, unknown = 0, lost = 0;
             while (!_stopping)
             {
                 // 転送要求を出し直すのは Read の中だけ。Read の外にいた時間 (受信機ごとに分ける処理・スレッドが止められていた間) を測る
@@ -1045,6 +1078,24 @@ public sealed class It930xDevice
                 Interlocked.Add(ref _tsBytes, got);
                 Interlocked.Increment(ref _tsReads);
                 _demux.Push(buffer.AsSpan(0, got));
+                if (diagnostics && Environment.TickCount64 >= diagnosticNext)
+                {
+                    var now = Environment.TickCount64;
+                    var inputs = _demux.InputSnapshot();
+                    var rates = new string[inputs.Length];
+                    for (var i = 0; i < inputs.Length; i++)
+                    {
+                        rates[i] = $"{i}:{inputs[i].Packets - diagnosticPackets![i]}({(inputs[i].Attached ? "接続" : "未接続")})";
+                        diagnosticPackets[i] = inputs[i].Packets;
+                    }
+                    Log.Write($"[{Label}] 入力の診断: {now - diagnosticAt} ms、パケット数と現在の出口 {string.Join(" ", rates)}");
+                    Log.Write($"[{Label}] 分離の診断: 飛ばした {_demux.Skipped - skipped} バイト、知らない同期バイト {_demux.Unknown - unknown}、揃え直し {_demux.Lost - lost} (約 10 秒)");
+                    skipped = _demux.Skipped;
+                    unknown = _demux.Unknown;
+                    lost = _demux.Lost;
+                    diagnosticAt = now;
+                    diagnosticNext = now + 10_000;
+                }
             }
         }
         catch (Exception error)
@@ -1487,13 +1538,33 @@ public sealed class It930xDevice
             Log.Write($"[{Label}] TS の入力を閉じられなかったので、受信機をスリープにして電源を切ってから EP 0x84 の読み出しを止めます");
             Quiet();
         }
-        StopReader();
+        var readerStopped = StopReader();
         for (var input = 0; input < It930xBridge.TsInputs; input++) _demux.Detach(input)?.Complete();
+        if (ExperimentalNullFilter) FinishExperimentalFilter(inputsClosed, readerStopped);
         if (inputsClosed) Quiet();
         _usb.Dispose();
         Log.Write($"[{Label}] 閉じました");
         // 取っていたもう片方の側を返す (USB を閉じたあと。一覧のロックは持っている)
         Unlink();
+    }
+
+    /// <summary>入力と読み出しを止められたときだけ、実験のフィルターをバイパスする。Registry の中で呼ぶ</summary>
+    private void FinishExperimentalFilter(bool inputsClosed, bool readerStopped)
+    {
+        try
+        {
+            if (!inputsClosed || !readerStopped)
+                throw new IOException("入力を閉じたか、読み出しを止めたことを確かめられません");
+            if (Bridge.ReadRegisters(It930xBridge.TsEnable, It930xBridge.TsInputs).Any(value => value != 0))
+                throw new IOException("TS の入力のレジスタがすべて 0 ではありません");
+            Bridge.BypassExperimentalNullFilter();
+            Log.Write($"[{Label}] 実験のフィルターをバイパスする値を書きました (動作は未確認。元の状態への復元ではありません)");
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException)
+        {
+            ExperimentalFailures.Add(Port);
+            Log.Fault($"[{Label}] 実験のフィルターをバイパスできませんでした ({error.Message})。状態は不明です。このプロセスでは開き直しません");
+        }
     }
 
     /// <summary>受信機を全部スリープにし、電源を切る (<see cref="Close"/>)。受信機 1 つのスリープに失敗しても、ほかの受信機と電源は切る</summary>
@@ -1727,6 +1798,14 @@ public sealed class It930xTuner : ITuneDevice
         }
     }
 
+    internal static void CheckExperiment(ChannelTable.Tuning tuning, bool experimental)
+    {
+        var allowed = tuning.Type == "GR" && tuning.Delivery == ChannelTable.SysIsdbt
+            || tuning.Type is "BS" or "CS" && tuning.Delivery == ChannelTable.SysIsdbs;
+        if (experimental && !allowed)
+            throw new IOException("NULL PID の実験中は地上波・BS・CS だけを選局できます");
+    }
+
     public void Tune(ChannelTable.Tuning tuning)
     {
         // 給電は 15 V だけ (IT930x の仕様書 8)。11 V は機材を開く前に断る
@@ -1740,6 +1819,7 @@ public sealed class It930xTuner : ITuneDevice
             // 受けられない種別は、機材に触る前に断る。機種は開かずに調べ、分からなければ開いたあとに確かめる
             _model ??= _device?.Model ?? _identify?.Invoke();
             if (_model is { } known) Check(tuning, known);
+            if (_device is { } current) CheckExperiment(tuning, current.ExperimentalNullFilter);
             StopOutput();
             IsdbcLocked = false;
             Tsmf = null;
@@ -1751,6 +1831,7 @@ public sealed class It930xTuner : ITuneDevice
             try
             {
                 _device ??= _acquire();
+                CheckExperiment(tuning, _device.ExperimentalNullFilter);
                 if (_model != _device.Model)
                 {
                     _model = _device.Model;

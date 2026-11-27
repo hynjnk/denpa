@@ -414,6 +414,33 @@ public sealed class It930xBridge
     /// <summary>入力ごとに、使うか (<see cref="ConfigureTs"/> の同期バイトが 0 でないか)。<see cref="EnableTsInputs"/> が開けるのはこれだけ</summary>
     private bool[] _used = [true, true, true, true, true];
 
+    /// <summary>実験用。入力をすべて閉じたまま呼ぶ。値の出どころと未確認の点は docs/it930x-null-filter-experiment.md</summary>
+    internal void ConfigureExperimentalNullFilter()
+    {
+        uint[] slots = [0xDA15, 0xDA26, 0xDA2A, 0xDA2E, 0xDA80];
+        uint[] modes = [0xDA13, 0xDA25, 0xDA29, 0xDA2D, 0xDA7F];
+        for (var port = 0; port < TsInputs; port++)
+        {
+            WriteRegisters(0xDA16, [0xFF, 0x1F]);
+            WriteRegister(0xDA14, 1);
+            WriteRegister(slots[port], 0);
+            WriteRegister(modes[port], 0);
+            WriteRegister(TsAggregateMode + (uint)port, 3);
+            WriteRegisters(0xDA81 + (uint)(2 * port), [0, 0]);
+        }
+    }
+
+    /// <summary>実験の終了時、入力を全部閉じてから同期バイトだけのモードにする。元のレジスタ値には戻さない</summary>
+    internal void BypassExperimentalNullFilter()
+    {
+        uint[] modes = [0xDA13, 0xDA25, 0xDA29, 0xDA2D, 0xDA7F];
+        for (var port = 0; port < TsInputs; port++)
+        {
+            WriteRegister(modes[port], 0);
+            WriteRegister(TsAggregateMode + (uint)port, 1);
+        }
+    }
+
     /// <summary>
     /// TS の経路を設定する。入力 0〜4 のパケットの先頭を <see cref="SyncBytes"/> に付け替えて 1 本にまとめ、EP 0x84 から出す。
     /// 入力はまだ開けない (<see cref="EnableTsInputs"/>)。

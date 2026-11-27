@@ -259,6 +259,15 @@ public sealed unsafe class UsbFsDevice : IUsbDevice
         private int _offset;
         private int _stalls;
         private bool _closed;
+        private readonly bool _diagnostic = Environment.GetEnvironmentVariable("DENPA_IT930X_DIAGNOSTICS") == "1";
+        private long _diagnosticNext = Environment.TickCount64 + 10_000;
+        private int _diagnosticPending;
+        private int _diagnosticMinimum;
+        private int _diagnosticMaxBatch;
+        private long _diagnosticReads;
+        private long _diagnosticBytes;
+        private int _diagnosticShort;
+        private int _diagnosticErrors;
 
         public InStream(UsbFsDevice owner, byte endpoint, int transferSize, int depth)
         {
@@ -266,6 +275,7 @@ public sealed unsafe class UsbFsDevice : IUsbDevice
             _urbs = new Urb*[depth];
             _done = new bool[depth];
             _pending = new bool[depth];
+            _diagnosticMinimum = depth;
             try
             {
                 for (var i = 0; i < depth; i++)
@@ -295,24 +305,40 @@ public sealed unsafe class UsbFsDevice : IUsbDevice
             if (Sys.Ioctl(_owner.Fd, SubmitUrb, (nint)urb) < 0) throw _owner.Failure("TS の転送要求を出せません");
             _pending[i] = true;
             _done[i] = false;
+            if (_diagnostic) _diagnosticPending++;
         }
 
         /// <summary>済んだ URB を全部回収する。1 つでも回収したら true</summary>
         private bool Reap()
         {
             var any = false;
+            var batch = 0;
             for (; ; )
             {
                 Urb* urb = null;
                 if (Sys.Ioctl(_owner.Fd, ReapUrbNoDelay, (nint)(&urb)) < 0)
                 {
                     var errno = Marshal.GetLastPInvokeError();
-                    if (errno is UsbFs.Eagain or UsbFs.Eintr) return any;
+                    if (errno is UsbFs.Eagain or UsbFs.Eintr)
+                    {
+                        if (_diagnostic) _diagnosticMaxBatch = Math.Max(_diagnosticMaxBatch, batch);
+                        return any;
+                    }
                     throw Failure(_owner.Name, "TS の転送要求を回収できません", errno);
                 }
                 var i = (int)(nint)urb->UserContext;
                 _pending[i] = false;
                 _done[i] = true;
+                if (_diagnostic)
+                {
+                    _diagnosticPending--;
+                    _diagnosticMinimum = Math.Min(_diagnosticMinimum, _diagnosticPending);
+                    _diagnosticReads++;
+                    _diagnosticBytes += urb->ActualLength;
+                    if (urb->ActualLength < urb->BufferLength) _diagnosticShort++;
+                    if (urb->Status != 0) _diagnosticErrors++;
+                    batch++;
+                }
                 any = true;
             }
         }
@@ -324,6 +350,16 @@ public sealed unsafe class UsbFsDevice : IUsbDevice
             for (; ; )
             {
                 Reap();
+                if (_diagnostic && Environment.TickCount64 >= _diagnosticNext)
+                {
+                    Log.Write($"[USB 診断] 未回収の要求の最小 {_diagnosticMinimum} 本 (完了済みを含む)、まとめて回収した最大 {_diagnosticMaxBatch} 本、"
+                        + $"完了 {_diagnosticReads} 本・{_diagnosticBytes} バイト、短い転送 {_diagnosticShort} 本、エラー {_diagnosticErrors} 本 (約 10 秒)");
+                    _diagnosticNext = Environment.TickCount64 + 10_000;
+                    _diagnosticMinimum = _diagnosticPending;
+                    _diagnosticMaxBatch = 0;
+                    _diagnosticReads = _diagnosticBytes = 0;
+                    _diagnosticShort = _diagnosticErrors = 0;
+                }
                 var copied = 0;
                 while (copied < buffer.Length && _done[_head])
                 {
