@@ -250,6 +250,24 @@ public class It930xTsTests
     }
 
     [Test]
+    public async Task 出口のない入力も数え出口の有無を読む()
+    {
+        var demux = new It930xTsDemux(It930xBridge.SyncBytes);
+        demux.Attach(0, new It930xTsOutput(SmallPipe()));
+        demux.Push(Mixed(3));
+        var before = demux.InputSnapshot();
+        await Assert.That(before[0].Packets).IsEqualTo(3L);
+        await Assert.That(before[0].Attached).IsTrue();
+        await Assert.That(before[1].Packets).IsEqualTo(3L);
+        await Assert.That(before[1].Attached).IsFalse();
+        demux.Detach(0);
+        demux.Push(Mixed(2));
+        var after = demux.InputSnapshot();
+        await Assert.That(after[0].Packets - before[0].Packets).IsEqualTo(2L);
+        await Assert.That(after[0].Attached).IsFalse();
+    }
+
+    [Test]
     public async Task 混ざった_5_本を入力ごとに分けて同期バイトを_0x47_に戻す()
     {
         var (demux, pipes) = Demux();
@@ -259,6 +277,135 @@ public class It930xTsTests
             await Assert.That(Received(pipes[input])).IsEquivalentTo(Enumerable.Range(0, 10).Select(number => (input, number)).ToList());
             await Assert.That(demux.Packets[input]).IsEqualTo(10L);
         }
+        await Assert.That(demux.Skipped + demux.Unknown + demux.Lost).IsEqualTo(0L);
+    }
+
+    [Test]
+    public async Task まとまりを越えても入力ごとの順序を保つ()
+    {
+        var (demux, pipes) = Demux();
+        demux.Push(Mixed(50));
+        for (var input = 0; input < 5; input++)
+        {
+            var expected = Enumerable.Range(0, 50).Select(number => (input, number));
+            await Assert.That(Received(pipes[input]).SequenceEqual(expected)).IsTrue();
+            await Assert.That(demux.Packets[input]).IsEqualTo(50L);
+        }
+    }
+
+    [Test]
+    [Arguments(16, 65536)]
+    [Arguments(17, 65536)]
+    [Arguments(32, 65536)]
+    [Arguments(33, 65536)]
+    [Arguments(33, 187)]
+    [Arguments(33, 1000)]
+    public async Task まとまりは同期バイト以外を変えずに渡す(int perInput, int chunkSize)
+    {
+        var (demux, pipes) = Demux();
+        var random = new Random(1234);
+        var expected = Enumerable.Range(0, 5).Select(_ => new List<byte>()).ToArray();
+        var mixed = new List<byte>();
+        for (var n = 0; n < perInput * 5; n++)
+        {
+            var input = n % 5;
+            var packet = new byte[188];
+            random.NextBytes(packet);
+            packet[0] = 0x47;
+            expected[input].AddRange(packet);
+            packet[0] = It930xBridge.SyncBytes[input];
+            mixed.AddRange(packet);
+        }
+        var bytes = mixed.ToArray();
+        for (var at = 0; at < bytes.Length; at += chunkSize)
+            demux.Push(bytes.AsSpan(at, Math.Min(chunkSize, bytes.Length - at)));
+        for (var input = 0; input < 5; input++)
+        {
+            await Assert.That(pipes[input].Reader.TryRead(out var result)).IsTrue();
+            var actual = System.Buffers.BuffersExtensions.ToArray(result.Buffer);
+            pipes[input].Reader.AdvanceTo(result.Buffer.End);
+            await Assert.That(actual.SequenceEqual(expected[input])).IsTrue();
+        }
+    }
+
+    [Test]
+    public async Task 同じ出口を共有する入力は元の順で渡す()
+    {
+        var demux = new It930xTsDemux(It930xBridge.SyncBytes);
+        var pipe = SmallPipe();
+        var output = new It930xTsOutput(pipe);
+        demux.Attach(0, output);
+        demux.Attach(1, output);
+        demux.Push(Mixed(40));
+        var expected = Enumerable.Range(0, 40).SelectMany(n => new[] { (0, n), (1, n) });
+        await Assert.That(Received(pipe).SequenceEqual(expected)).IsTrue();
+    }
+
+    [Test]
+    public async Task まとまりの出口が詰まっても他の入力を捨てない()
+    {
+        var demux = new It930xTsDemux(It930xBridge.SyncBytes);
+        var blocked = SmallPipe(pause: 188 * 4, resume: 188 * 2);
+        var live = SmallPipe();
+        var output = new It930xTsOutput(blocked);
+        demux.Attach(0, output);
+        demux.Attach(1, new It930xTsOutput(live));
+        demux.Push(Mixed(20));
+        demux.Push(Mixed(20));
+        await Assert.That(output.Packets).IsEqualTo(20L);
+        await Assert.That(output.Dropped).IsEqualTo(20L);
+        await Assert.That(Received(live).Count).IsEqualTo(40);
+        await Assert.That(Received(blocked).Count).IsEqualTo(20);
+        demux.Push(Mixed(20));
+        await Assert.That(output.Packets).IsEqualTo(40L);
+        await Assert.That(output.Dropped).IsEqualTo(20L);
+    }
+
+    [Test]
+    public async Task まとまりでも欠けの観測はパケットごとに行う()
+    {
+        var demux = new It930xTsDemux(It930xBridge.SyncBytes);
+        var output = new It930xTsOutput(SmallPipe());
+        var loss = output.WatchLoss();
+        demux.Attach(0, output);
+        var packets = Enumerable.Range(0, 40).Select(i =>
+        {
+            var packet = CountedPacket(0x100, i + (i >= 20 ? 1 : 0));
+            packet[0] = It930xBridge.SyncBytes[0];
+            return packet;
+        }).SelectMany(packet => packet).ToArray();
+        demux.Push(packets);
+        await Assert.That(loss.Jumps).IsEqualTo(1);
+        await Assert.That(output.Packets).IsEqualTo(40L);
+    }
+
+    [Test]
+    [Timeout(30000)]
+    public async Task まとまりを送る間の付け替えと完了は競合しても壊れない()
+    {
+        var demux = new It930xTsDemux(It930xBridge.SyncBytes);
+        var original = new It930xTsOutput(SmallPipe());
+        demux.Attach(0, original);
+        using var start = new ManualResetEventSlim();
+        var data = Mixed(80);
+        var writing = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 100; i++) demux.Push(data);
+        });
+        var switching = Task.Run(() =>
+        {
+            start.Wait();
+            for (var i = 0; i < 100; i++)
+            {
+                var next = new It930xTsOutput(SmallPipe());
+                demux.Attach(0, next)?.Complete();
+            }
+        });
+        start.Set();
+        await Task.WhenAll(writing, switching);
+        demux.Detach(0)?.Complete();
+        await Assert.That(demux.Packets[0]).IsEqualTo(8000L);
         await Assert.That(demux.Skipped + demux.Unknown + demux.Lost).IsEqualTo(0L);
     }
 

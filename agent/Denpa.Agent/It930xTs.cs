@@ -30,6 +30,9 @@ internal sealed class It930xTsDemux
     private readonly It930xTsOutput?[] _outputs;
     private readonly long[] _packets;
     private readonly It930xTsOutput?[] _targets;
+    private const int BatchPackets = 16;
+    private readonly byte[][] _batches;
+    private readonly int[] _batchLengths;
     private byte[] _store = new byte[It930xBridge.TsRequestSize + 2 * PacketSize];
     private int _used;
     private bool _aligned;
@@ -51,6 +54,8 @@ internal sealed class It930xTsDemux
         _outputs = new It930xTsOutput?[syncBytes.Count];
         _packets = new long[syncBytes.Count];
         _targets = new It930xTsOutput?[syncBytes.Count];
+        _batches = Enumerable.Range(0, syncBytes.Count).Select(_ => new byte[BatchPackets * PacketSize]).ToArray();
+        _batchLengths = new int[syncBytes.Count];
     }
 
     /// <summary>入力ごとに分けたパケットの数</summary>
@@ -58,6 +63,15 @@ internal sealed class It930xTsDemux
 
     /// <summary>入力 <paramref name="input"/> に分けたパケットの数。<see cref="Push"/> と別のスレッドから読む</summary>
     public long PacketsOf(int input) => Volatile.Read(ref _packets[input]);
+
+    /// <summary>各入力の累計と、その時点の出口の有無。出口の有無は区間全体の状態ではない</summary>
+    internal (long Packets, bool Attached)[] InputSnapshot()
+    {
+        var result = new (long, bool)[_packets.Length];
+        for (var i = 0; i < result.Length; i++)
+            result[i] = (PacketsOf(i), Volatile.Read(ref _outputs[i]) is not null);
+        return result;
+    }
 
     /// <summary>揃っていない間に飛ばしたバイトの数。EP からのバイト列が 188 バイトの並びから外れたときに増える。原因は USB の取りこぼしか、ブリッジの問題</summary>
     public long Skipped { get; private set; }
@@ -69,13 +83,34 @@ internal sealed class It930xTsDemux
     public long Lost { get; private set; }
 
     /// <summary>入力 <paramref name="input"/> のパケットを <paramref name="output"/> に渡しはじめる。前の出口があれば外して返す</summary>
-    public It930xTsOutput? Attach(int input, It930xTsOutput output) => Interlocked.Exchange(ref _outputs[input], output);
+    public It930xTsOutput? Attach(int input, It930xTsOutput output)
+    {
+        output.DiagnosticInput = input;
+        return Interlocked.Exchange(ref _outputs[input], output);
+    }
 
     /// <summary>入力 <paramref name="input"/> の出口を外して返す。外したあとも、その時に動いている <see cref="Push"/> の 1 回ぶんは渡ることがある</summary>
     public It930xTsOutput? Detach(int input) => Interlocked.Exchange(ref _outputs[input], null);
 
     /// <summary>読んだバイト列を足し、取り出せたパケットを入力ごとの出口に渡す。188 バイトに満たない残りは次の呼び出しまで持ち越す</summary>
     public void Push(ReadOnlySpan<byte> data)
+    {
+        try
+        {
+            PushCore(data);
+        }
+        catch
+        {
+            // 途中で失敗したまとまりを、次の呼び出しで別の出口に渡さない。
+            Array.Clear(_batchLengths);
+            Array.Clear(_targets);
+            _used = 0;
+            _aligned = false;
+            throw;
+        }
+    }
+
+    private void PushCore(ReadOnlySpan<byte> data)
     {
         if (_used + data.Length > _store.Length) Array.Resize(ref _store, Math.Max(_store.Length * 2, _used + data.Length));
         data.CopyTo(_store.AsSpan(_used));
@@ -84,6 +119,11 @@ internal sealed class It930xTsDemux
         // 1 回の呼び出しの間は、同じ出口に渡す (途中で付け替えられても、書きかけを別の出口に渡さない)
         var targets = _targets;
         for (var i = 0; i < targets.Length; i++) targets[i] = Volatile.Read(ref _outputs[i]);
+        // 同じ出口を複数の入力に付けた場合は、入力をまたぐ順序も保つ。
+        var shared = false;
+        for (var i = 0; i < targets.Length; i++)
+            for (var j = 0; j < i; j++)
+                if (targets[i] is not null && targets[i] == targets[j]) shared = true;
         var written = 0;
 
         var at = 0;
@@ -100,7 +140,21 @@ internal sealed class It930xTsDemux
                     _packets[input]++;
                     if (targets[input] is { } output)
                     {
-                        output.Write(_store.AsSpan(at, PacketSize));
+                        var packet = _store.AsSpan(at, PacketSize);
+                        if (shared || !output.CanBatch) output.Write(packet);
+                        else
+                        {
+                            output.Observe(packet);
+                            var length = _batchLengths[input];
+                            packet.CopyTo(_batches[input].AsSpan(length));
+                            length += PacketSize;
+                            _batchLengths[input] = length;
+                            if (length == _batches[input].Length)
+                            {
+                                output.WriteBatch(_batches[input].AsSpan(0, length));
+                                _batchLengths[input] = 0;
+                            }
+                        }
                         written |= 1 << input;
                     }
                     at += PacketSize;
@@ -131,6 +185,11 @@ internal sealed class It930xTsDemux
 
         for (var i = 0; i < targets.Length; i++)
         {
+            if (_batchLengths[i] > 0)
+            {
+                targets[i]!.WriteBatch(_batches[i].AsSpan(0, _batchLengths[i]));
+                _batchLengths[i] = 0;
+            }
             if ((written & (1 << i)) != 0) targets[i]!.Commit();
         }
         Array.Clear(targets);
@@ -162,6 +221,13 @@ internal sealed class It930xTsOutput
     private readonly TsmfEmit _route;
     private readonly TlvEmit _storeTlv;
     private long _gaps;
+    private readonly ContinuityTracker? _diagnostic =
+        Environment.GetEnvironmentVariable("DENPA_IT930X_DIAGNOSTICS") == "1" ? new() : null;
+    private long _diagnosticNext = Environment.TickCount64 + 10_000;
+    private long _diagnosticJumps;
+    private long _diagnosticErrors;
+    private long _diagnosticDropped;
+    internal int DiagnosticInput { get; set; }
 
     /// <summary>選局の途中で、TSMF のヘッダーにある選んだ TS の種類が変わったときに、読む側に伝える理由 (<see cref="TsmfSelector.FormatChanged"/>)</summary>
     public const string FormatChangedReason = "選んだ TS の形式が変わりました";
@@ -224,7 +290,7 @@ internal sealed class It930xTsOutput
     /// </summary>
     public void Write(ReadOnlySpan<byte> packet)
     {
-        Volatile.Read(ref _loss)?.Push(packet, Environment.TickCount64);
+        Observe(packet);
         if (_tsmf is not { } tsmf)
         {
             Store(packet);
@@ -232,6 +298,37 @@ internal sealed class It930xTsOutput
         }
         tsmf.Push(packet, _route);
         if (tsmf.FormatChanged) Complete(FormatChangedReason);
+    }
+
+    internal bool CanBatch => _tsmf is null && _tlv is null;
+
+    internal void Observe(ReadOnlySpan<byte> packet)
+    {
+        _diagnostic?.Push(packet);
+        Volatile.Read(ref _loss)?.Push(packet, Environment.TickCount64);
+    }
+
+    internal void WriteBatch(ReadOnlySpan<byte> packets)
+    {
+        lock (_gate)
+        {
+            for (var at = 0; at < packets.Length;)
+            {
+                if (_closed) return;
+                if (Full())
+                {
+                    if (!_closed) Dropped++;
+                    at += It930xTsDemux.PacketSize;
+                    continue;
+                }
+                var remaining = packets[at..];
+                remaining.CopyTo(_writer.GetSpan(remaining.Length));
+                _writer.Advance(remaining.Length);
+                _unflushed = true;
+                Packets += remaining.Length / It930xTsDemux.PacketSize;
+                return;
+            }
+        }
     }
 
     /// <summary>TSMF から選んだ単位を、TS ならそのまま、分割 TLV なら組み立ててから詰める</summary>
@@ -272,6 +369,15 @@ internal sealed class It930xTsOutput
     /// <summary>詰めたぶんを読む側に渡す。待たない。溢れていれば、読む側が追いつくまで <see cref="Write"/> が捨てる</summary>
     public void Commit()
     {
+        if (_diagnostic is { } diagnostic && Environment.TickCount64 >= _diagnosticNext)
+        {
+            Log.Write($"[IT930x 診断] 入力 {DiagnosticInput} の連続性の飛び {diagnostic.Jumps - _diagnosticJumps}、"
+                + $"transport_error_indicator {diagnostic.Errors - _diagnosticErrors}、出口で捨てたパケット {Dropped - _diagnosticDropped} (約 10 秒)");
+            _diagnosticJumps = diagnostic.Jumps;
+            _diagnosticErrors = diagnostic.Errors;
+            _diagnosticDropped = Dropped;
+            _diagnosticNext = Environment.TickCount64 + 10_000;
+        }
         lock (_gate)
         {
             if (_closed || !_unflushed || Full()) return;
