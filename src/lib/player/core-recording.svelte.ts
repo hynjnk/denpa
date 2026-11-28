@@ -681,6 +681,7 @@ export function recordingPlayback(options: RecordingPlaybackOptions) {
     localLookup = loadOffline(rec.id).catch(() => null);
     const asked = stored(CODEC_KEY);
     // メニューに並べない H.264・H.265 (`WATCH_HIDDEN_CODECS`) を前に選んでいた端末は、自動として扱う
+    // (元の TS だけの録画は H.264 も並ぶが、自動でも H.264 を選ぶので同じ結果になる)
     choice = asked === "av1" || asked === "mpeg2" ? asked : "auto";
     void (async () => {
       const [held, got] = await Promise.all([
@@ -1442,9 +1443,18 @@ export function recordingPlayback(options: RecordingPlaybackOptions) {
   }
 
   /**
+   * **メニューに並べないコーデック。** エンコード済みのファイルがある録画は、その形式を「自動」で使うので
+   * H.264・H.265 は並べない (`WATCH_HIDDEN_CODECS`)。**元の TS しか無い録画は、その場の変換しかない**ので
+   * H.264 も並べる (設定の「ライブで使うコーデック」で AV1 を外していれば、H.264 と MPEG-2 だけになる)
+   */
+  const hiddenCodecs = $derived(
+    info?.axis === "ts" ? (["hevc"] as const) : WATCH_HIDDEN_CODECS,
+  );
+
+  /**
    * メニューに並べるもの。この端末で観られる方式があるコーデックが 2 つ以上あるときだけ出す。
    * 互換モードは流せるもの (H.264・AV1・MPEG-2) を並べて描けない形式は押せなくし (ライブと同じ)、
-   * 端末に保存したものを描いている間は出さない。H.264・H.265 (`WATCH_HIDDEN_CODECS`) は並べない (自動では選ぶ)
+   * 端末に保存したものを描いている間は出さない。`hiddenCodecs` は並べない (自動では選ぶ)
    */
   const codecMenu = $derived.by(
     (): { key: string; label: string; disabled?: boolean }[] => {
@@ -1454,8 +1464,7 @@ export function recordingPlayback(options: RecordingPlaybackOptions) {
         compat && canvasAbility !== null
           ? canvasChoices(info, canvasAbility)
               .filter(
-                (item) =>
-                  !WATCH_HIDDEN_CODECS.some((codec) => codec === item.codec),
+                (item) => !hiddenCodecs.some((codec) => codec === item.codec),
               )
               // 並びはほかのメニューと同じ (`MENU_ORDER`)。`canvasChoices` の並びは選ぶ順 (`pickCanvas`) のまま
               .sort(
@@ -1467,7 +1476,7 @@ export function recordingPlayback(options: RecordingPlaybackOptions) {
                 label: codecLabel(item.codec),
                 disabled: !item.drawable,
               }))
-          : codecChoices(info, ability(), WATCH_HIDDEN_CODECS).map((codec) => ({
+          : codecChoices(info, ability(), hiddenCodecs).map((codec) => ({
               key: codec,
               label: codecLabel(codec),
             }));

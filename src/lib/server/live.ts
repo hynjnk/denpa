@@ -1365,7 +1365,7 @@ export function allowedCodec(
   allowed: readonly LiveCodec[] = enabledLiveCodecs(),
 ): LiveCodec {
   if (broadcast === "hevc" && codec === "hevc") return codec;
-  return allowed.includes(codec) ? codec : allowed[0] ?? codec;
+  return allowed.includes(codec) ? codec : (allowed[0] ?? codec);
 }
 
 /**

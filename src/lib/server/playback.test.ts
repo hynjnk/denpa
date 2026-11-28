@@ -362,6 +362,16 @@ describe("何を出せるか (playbackPlan)", () => {
     expect(plan?.ts?.head).toBe(TS_START);
   });
 
+  test("ライブで使うコーデックに AV1 が無ければ、元の TS のその場の変換に AV1 を出さない", async () => {
+    saveSettings({ liveCodecs: ["h264"] });
+    const plan = await playbackPlan(seed({ ts_path: ts }));
+    expect(plan?.info.offers).toEqual([
+      { codec: "h264", way: "stream", codecs: "avc1.640029,mp4a.40.2" },
+      { codec: "mpeg2", way: "raw" },
+    ]);
+    saveSettings({ liveCodecs: ["av1", "hevc", "h264"] });
+  });
+
   test("4K の局の元の録画だけ: 放送の HEVC の詰め替えと H.264・AV1 への変換。MPEG-2 は出さない。物差しは録画の先頭", async () => {
     const plan = await playbackPlan(uhdRecording());
     expect(plan?.info.axis).toBe("ts");

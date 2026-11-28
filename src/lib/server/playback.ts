@@ -103,6 +103,7 @@ import { type EncodedColumns, encodedFile, encodedFiles } from "./library";
 import {
   audioArgs,
   blameLiveHw,
+  enabledLiveCodecs,
   HEVC_COPY,
   liveHwAvailable,
   liveRungCodec,
@@ -535,7 +536,16 @@ export async function playbackPlan(
       codecs: /codecs="([^"]+)"/.exec(BROADCAST_HEVC)?.[1] ?? "",
     });
   }
+  /*
+   * **その場の変換で出すコーデックは、設定の「ライブで使うコーデック」に合わせる。**
+   * 録画の観る画面もライブと同じトランスコードを使うので、AV1 を外していれば AV1 を出さない
+   * (ソフトウェアの AV1 は非力な CPU で実時間に間に合わない)。エンコード済みのファイルはそのまま出す。
+   * H.264 は、どの設定でも最後の受け皿として出す
+   */
+  const transcodes = new Set(enabledLiveCodecs());
+  transcodes.add("h264");
   for (const codec of ["h264", "av1"] as const) {
+    if (!transcodes.has(codec)) continue;
     const same = known.find((file) => file.codec === codec);
     if (same !== undefined) {
       offers.push({
