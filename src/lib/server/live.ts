@@ -1295,32 +1295,41 @@ export function pickLiveHw(
 }
 
 /**
- * **ライブで H.265 を出せるか。** H.265 はソフトウェアでエンコードしないので、ライブの印 (`liveHwAllow`) で GPU に
- * 載っていて、最近落ちていないときだけ。画面のメニューと「自動」(`viewing.viewingOptions`)、選局の指示を
- * 受けるところ (`attend`。出せなければ H.264 にする) が使う。順番 (`liveTurn`) は進めない
+ * **ライブで H.265 を出せるか。** 設定の「ライブで使うコーデック」に H.265 があり、H.265 はソフトウェアで
+ * エンコードしないので、ライブの印 (`liveHwAllow`) で GPU に載っていて、最近落ちていないときだけ。
+ * 画面のメニューと「自動」(`viewing.viewingOptions`)、選局の指示を受けるところ (`attend`。出せなければ H.264 にする) が使う。
+ * 順番 (`liveTurn`) は進めない
  */
 export function liveHevc(devices: HwDevice[] = hwEncode().devices): boolean {
-  return liveHwAvailable("hevc", true, devices) !== null;
+  return (
+    settings().liveCodecs.includes("hevc") &&
+    liveHwAvailable("hevc", true, devices) !== null
+  );
 }
 
 /**
- * ソフトウェアでもライブに間に合うコーデック。**H.264 (x264) だけ。** SVT-AV1 は小さな CPU では
- * 1080i のライブに追いつかないので数えない (「自動」が AV1 を選ぶのは今までどおり。`autoCodec`)
+ * ソフトウェアでもライブに間に合うコーデック。**H.264 (x264) はいつも。** SVT-AV1 は小さな CPU では
+ * 1080i のライブに追いつかないので、**ライブで AV1 を選んだときだけ**候補にする (`softwareAv1`)。
+ * 大きな CPU では AV1 のほうが小さく、GPU の無い機械でも使いたいため
  */
 const REALTIME_SOFTWARE: LiveCodec = "h264";
 
 /**
  * **ライブでその場でエンコードできるコーデック。** エンコード済みの順 (`autoOrder("encoded")`。AV1 → H.265 → H.264) のうち、
- * ライブの印 (`liveHwAllow`) で GPU に載って最近落ちていないもの (`liveHevc` と同じ決め方) と、ソフトウェアの H.264。
- * 先頭がコーデックのメニューに並ぶ候補 (`#lib/live-choice.ts` の `shownCodec`・`hiddenCodecs`。`viewing.viewingOptions` が渡す)。
+ * ライブの印 (`liveHwAllow`) で GPU に載って最近落ちていないもの (`liveHevc` と同じ決め方) と、
+ * ソフトウェアの H.264。**`softwareAv1` が true なら、GPU の無い AV1 もソフトウェア (SVT-AV1) で候補にする**
+ * (設定の「ライブで使うコーデック」で AV1 を選んだとき。`viewing.enabledLiveCodecs`)。
  * 順番 (`liveTurn`) は進めない。`devices` はテストで差し替えるときだけ渡す
  */
 export function liveRealtime(
   devices: HwDevice[] = hwEncode().devices,
+  /** GPU が無くてもソフトウェアの AV1 を候補にするか (ライブで AV1 を選んだとき) */
+  softwareAv1 = false,
 ): LiveCodec[] {
   return autoOrder("encoded").filter(
     (codec) =>
       codec === REALTIME_SOFTWARE ||
+      (codec === "av1" && softwareAv1) ||
       liveHwAvailable(codec, true, devices) !== null,
   );
 }

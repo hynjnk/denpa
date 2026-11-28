@@ -71,7 +71,6 @@ import {
   keptChoice,
   type LiveChoice,
   type LiveFormat,
-  shownCodec,
 } from "#lib/live-choice.js";
 import { liveTuner, pinnedTuner } from "#lib/live-tuner.svelte.js";
 import {
@@ -258,8 +257,8 @@ export interface PlaybackOptions {
    */
   hevc?: boolean;
   /**
-   * その場でエンコードできるコーデック (AV1 → H.265 → H.264 の順。サーバが決める。`server/viewing.ts` の `liveCodecs`)。
-   * コーデックのメニューには、この先頭から端末で再生できるものを 1 つだけ並べる (`menuCodec`)。省くと H.264 だけ
+   * ライブで使うコーデック (AV1 → H.265 → H.264 の順。サーバが決める。`server/viewing.ts` の `liveCodecs`)。
+   * コーデックのメニューには、このうち端末で再生できるものを**全部**並べる (`menuCodecs`)。省くと H.264 だけ
    */
   liveCodecs?: readonly LiveCodec[];
 }
@@ -1983,22 +1982,27 @@ export function playbackCore(options: PlaybackCoreOptions) {
   }
 
   /**
-   * **コーデックのメニューに並べる、エンコードするもの (1 つだけ)。** サーバがその場でエンコードできる並び (`options.liveCodecs`) の
-   * 先頭から、この端末で再生できるもの (`#lib/live-choice.ts` の `shownCodec`)。再生できるかは MSE で受け取れるか (互換モードなら描けるか) で見て、
+   * **コーデックのメニューに並べる、エンコードするもの (全部)。** サーバがライブで使うと決めた並び (`options.liveCodecs`) を
+   * そのまま並べる。再生できるかはメニューの `unavailable` が「(再生できません)」として押せなくする。
    * 途中で打ち切ったか (`av1GaveUp` など) は見ない (見るとメニューが開いている間に入れ替わる)。
    * H.265 は追っかけ・互換モード・4K の局 (放送のままが HEVC の詰め替え) では出さないので並びから外す
    */
-  function menuCodec(): LiveCodec | null {
+  function menuCodecs(): LiveCodec[] {
     const noHevc = compat || chase !== null || broadcastKind() === "hevc";
-    const codecs = (options.liveCodecs ?? ["h264"]).filter(
+    return (options.liveCodecs ?? ["h264"]).filter(
       (id) => !(noHevc && id === "hevc"),
     );
-    return shownCodec(codecs, (id) => (compat ? canvasCan(id) : mseCan(id)));
   }
 
-  /** いま使う選択。覚えていたエンコードするものは、メニューに並んでいるもの (`menuCodec`) と同じときだけ (`keptChoice`) */
+  /**
+   * いま使う選択。覚えていたエンコードするものは、メニューに並んでいて**この端末で再生できる**ときだけ
+   * (`keptChoice`。再生できないものを選んでいたら自動)
+   */
   function inUse(): LiveChoice {
-    return keptChoice(choice, menuCodec());
+    const playable = menuCodecs().filter((id) =>
+      compat ? canvasCan(id) : mseCan(id),
+    );
+    return keptChoice(choice, playable);
   }
 
   /**
@@ -2318,8 +2322,11 @@ export function playbackCore(options: PlaybackCoreOptions) {
 
   /** 互換モードで描けない形式。**切り替えで選ばせない** (互換モードでなければ空) */
   function unavailable(): LiveCodec[] {
-    if (!compat || compatSupport === null) return [];
-    return LIVE_CODECS.map((c) => c.id).filter((id) => !canvasCan(id));
+    if (compat) {
+      if (compatSupport === null) return [];
+      return LIVE_CODECS.map((c) => c.id).filter((id) => !canvasCan(id));
+    }
+    return LIVE_CODECS.map((c) => c.id).filter((id) => !mseCan(id));
   }
 
   /** 互換モードで描けるか (`raw/support.ts` の `canvasSupport`)。H.265 は互換モードでは使わない */
@@ -3760,9 +3767,9 @@ export function playbackCore(options: PlaybackCoreOptions) {
     get choice() {
       return inUse();
     },
-    /** コーデックのメニューに並べる、エンコードするもの (`menuCodec`) */
+    /** コーデックのメニューに並べる、エンコードするもの (`menuCodecs`) */
     get shown() {
-      return menuCodec();
+      return menuCodecs();
     },
     setChoice,
     /** 前のフレームを貼っているか。**切り替えの間の黒を埋めている** */

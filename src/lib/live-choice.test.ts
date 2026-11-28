@@ -9,7 +9,6 @@ import {
   hiddenCodecs,
   keptChoice,
   readChoice,
-  shownCodec,
 } from "./live-choice";
 
 const all = { rawOk: true, av1: true, hevc: true, h264: true };
@@ -112,54 +111,27 @@ describe("覚えていた選択の読み方", () => {
     expect(readChoice(3)).toBe("auto");
   });
 
-  test("エンコードするものは、いまメニューに並んでいるものと同じときだけ使い、違えば自動", () => {
-    expect(keptChoice("hevc", "hevc")).toBe("hevc");
-    expect(keptChoice("h264", "hevc")).toBe("auto");
-    expect(keptChoice("av1", "h264")).toBe("auto");
-    expect(keptChoice("av1", null)).toBe("auto");
+  test("エンコードするものは、いまメニューに並んでいるものに無ければ自動", () => {
+    expect(keptChoice("hevc", ["hevc", "h264"])).toBe("hevc");
+    expect(keptChoice("h264", ["hevc"])).toBe("auto");
+    expect(keptChoice("av1", ["av1", "h264"])).toBe("av1");
+    expect(keptChoice("av1", [])).toBe("auto");
     // 自動と MPEG-2 は並びに関わらずそのまま
-    expect(keptChoice("auto", "h264")).toBe("auto");
-    expect(keptChoice("raw", null)).toBe("raw");
+    expect(keptChoice("auto", ["h264"])).toBe("auto");
+    expect(keptChoice("raw", [])).toBe("raw");
   });
 });
 
 /**
- * **メニューに並べるエンコードするもの** (`shownCodec`)。サーバがその場でエンコードできる並びの先頭から、端末で再生できるもの 1 つ。
- * テレビのアプリに外させるもの (`hiddenCodecs`) は、並びの先頭以外
+ * **テレビのアプリに外させるもの** (`hiddenCodecs`)。設定で選ばれていない・その場でエンコードできないもの。
+ * 画面のメニューは `liveCodecs` を全部並べ、再生できないものは `unavailable` で押せなくする
  */
 describe("メニューに並べるコーデック", () => {
-  const plays =
-    (...ok: string[]) =>
-    (codec: string) =>
-      ok.includes(codec);
-
-  test("GPU が無ければ H.264", () => {
-    expect(shownCodec(["h264"], plays("av1", "hevc", "h264"))).toBe("h264");
-  });
-
-  test("GPU で H.264 と H.265 をエンコードできれば、H.265 を再生できる端末は H.265、できない端末は H.264", () => {
-    expect(shownCodec(["hevc", "h264"], plays("av1", "hevc", "h264"))).toBe(
-      "hevc",
-    );
-    expect(shownCodec(["hevc", "h264"], plays("av1", "h264"))).toBe("h264");
-  });
-
-  test("GPU で AV1 をエンコードできれば、AV1 を再生できる端末は AV1", () => {
-    expect(
-      shownCodec(["av1", "hevc", "h264"], plays("av1", "hevc", "h264")),
-    ).toBe("av1");
-    expect(shownCodec(["av1", "h264"], plays("h264"))).toBe("h264");
-  });
-
-  test("どれも再生できなければ並びの先頭、並びが空なら null", () => {
-    expect(shownCodec(["hevc", "h264"], plays())).toBe("hevc");
-    expect(shownCodec([], plays("h264"))).toBeNull();
-  });
-
-  test("テレビのアプリには、並びの先頭以外を外させる", () => {
+  test("選ばれていないものだけを外す", () => {
     expect(hiddenCodecs(["h264"])).toEqual(["av1", "hevc"]);
-    expect(hiddenCodecs(["hevc", "h264"])).toEqual(["av1", "h264"]);
-    expect(hiddenCodecs(["av1", "hevc", "h264"])).toEqual(["hevc", "h264"]);
+    expect(hiddenCodecs(["hevc", "h264"])).toEqual(["av1"]);
+    expect(hiddenCodecs(["av1", "hevc", "h264"])).toEqual([]);
+    expect(hiddenCodecs([])).toEqual(["av1", "hevc", "h264"]);
   });
 });
 

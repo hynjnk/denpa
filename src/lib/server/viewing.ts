@@ -32,19 +32,38 @@ interface ViewingOptions {
   /** 開いた名前が家の中か */
   indoor: boolean;
   /**
-   * ライブでその場でエンコードできるコーデック (`live.liveRealtime`。AV1 → H.265 → H.264 の順)。画面はこの先頭から
-   * 端末で再生できるものを 1 つだけメニューに並べる (`#lib/live-choice.ts` の `shownCodec`)
+   * **ライブで使うコーデック** (`live.enabledLiveCodecs`。設定の「ライブで使うコーデック」で選んだもののうち、
+   * その場でエンコードできるもの)。画面はこの**全部**をメニューに並べる (`#lib/live-choice.ts` はもう 1 つに絞らない)
    */
   liveCodecs: LiveCodec[];
   /**
-   * テレビのアプリのメニューから外すもの。エンコードするコーデックのうち `liveCodecs` の先頭以外 (`hiddenCodecs`)。
+   * テレビのアプリのメニューから外すもの。**設定で選ばれていない・その場でエンコードできないコーデック**。
    * アプリは端末で再生できるかを見ずにこれを外す
    */
   hidden: LiveCodec[];
   /**
-   * ライブで H.265 を出せるか。**ライブのエンコーダが GPU のときだけ** (`liveCodecs` に H.265 があるか)。出せなければ「自動」で選ばない
+   * ライブで H.265 を出せるか。**ライブで使うコーデックに H.265 があり、エンコーダが GPU のときだけ**。
+   * 出せなければ「自動」で選ばない
    */
   hevc: boolean;
+}
+
+/**
+ * **設定で選ばれた、ライブで使うコーデック。** 録画の `codecs` とは別 (`settings().liveCodecs`)。
+ *
+ * - H.264 はいつも候補 (GPU が無ければソフトウェア)
+ * - AV1 は選ばれていれば、GPU が無くてもソフトウェア (SVT-AV1) で候補
+ * - H.265 は GPU でエンコードできるときだけ候補 (ソフトウェアのエンコーダが無い)
+ *
+ * 何も残らない (H.265 だけ選んだが GPU が無いなど) なら **H.264 に戻す**。ライブで出せる形式が
+ * 無い状態を作らない (画面の「自動」も、外から来たリクエストも 406 にしない)
+ */
+export function enabledLiveCodecs(): LiveCodec[] {
+  const enabled = settings().liveCodecs;
+  const list = liveRealtime(undefined, enabled.includes("av1")).filter(
+    (codec) => enabled.includes(codec),
+  );
+  return list.length > 0 ? list : ["h264"];
 }
 
 /**
@@ -52,7 +71,7 @@ interface ViewingOptions {
  */
 export function viewingOptions(
   url: URL,
-  live: LiveCodec[] = liveRealtime(),
+  live: LiveCodec[] = enabledLiveCodecs(),
 ): ViewingOptions {
   return {
     indoor: indoorOf(url),
@@ -111,8 +130,11 @@ export function autoFormat(o: {
   broadcast?: BroadcastCodec;
   hevc?: boolean;
   pick?: Parameters<typeof rungCodec>[2];
+  /** ライブで使うコーデック。省くと設定から (`enabledLiveCodecs`) */
+  live?: readonly LiveCodec[];
 }): LiveFormat | null {
   const uhd = o.broadcast === "hevc";
+  const live = o.live ?? enabledLiveCodecs();
   if (o.rung !== 0) {
     const codecs = o.formats.filter(
       (format): format is LiveCodec =>
@@ -126,11 +148,13 @@ export function autoFormat(o: {
   return autoCodec({
     indoor: o.indoor,
     rawOk: !uhd && has("raw"),
-    av1: has("av1"),
-    // 4K の局の H.265 は放送の HEVC の詰め替えなので、追っかけ (4K の局の録画) でも出す
+    av1: has("av1") && live.includes("av1"),
+    // 4K の局の H.265 は放送の HEVC の詰め替えなので、追っかけ (4K の局の録画) でも出す。
+    // TS の局の H.265 は、ライブで使うコーデックに入っていて GPU のときだけ
     hevc:
-      has("hevc") && (uhd || (o.scene === "live" && (o.hevc ?? liveHevc()))),
-    h264: has("h264"),
+      has("hevc") &&
+      (uhd || (o.scene === "live" && (o.hevc ?? live.includes("hevc")))),
+    h264: has("h264") && live.includes("h264"),
     compat: false,
     broadcast: uhd ? "hevc" : "mpeg2",
   });
@@ -256,20 +280,28 @@ export function warmFormat(
   indoor: boolean,
   broadcast: BroadcastCodec = "mpeg2",
 ): LiveFormat {
+  const live = enabledLiveCodecs();
   if (choice === "raw") return broadcastFormat(broadcast);
-  if (choice !== "auto" && !(broadcast === "hevc" && choice === "hevc"))
+  if (
+    choice !== "auto" &&
+    !(broadcast === "hevc" && choice === "hevc") &&
+    live.includes(choice)
+  )
     return choice;
   return (
     autoCodec({
       indoor,
       rawOk: true,
-      // どれも受け取れるとみるので、家の中は放送のまま、外は AV1 が先に当たる (H.265・H.264 には進まない)
-      av1: true,
-      hevc: true,
-      h264: true,
+      // 設定で選ばれたものだけを候補にする。家の中は放送のまま、外はその中で先のもの。
+      // 4K の局の HEVC は放送のままの詰め替えなので、ライブの H.265 の設定とは関係なく出す
+      av1: live.includes("av1"),
+      hevc: broadcast === "hevc" || live.includes("hevc"),
+      h264: live.includes("h264"),
       compat: false,
       broadcast,
-    }) ?? "h264"
+    }) ??
+    live[0] ??
+    "h264"
   );
 }
 

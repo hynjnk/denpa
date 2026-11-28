@@ -78,15 +78,16 @@ const AUTO = "auto";
  * 末尾に **MPEG-2** が並ぶ (ライブも追っかけも)。エンコードせずに放送そのままを
  * この端末でデコードする経路 (docs/stream.md#放送そのままmpeg-2を送る)。4K の局 (`broadcast` が `hevc`) では同じ場所が **H.265** で、
  * 放送の HEVC をエンコードせずに詰め替えたもの (docs/stream.md「4K の局のライブ」)。
- * **エンコードするものは `shown` の 1 つだけ並べる** (サーバがその場でエンコードできて、端末で再生できる先頭。`#lib/live-choice.ts` の `shownCodec`)。
- * ほかは自動が選んだときに値に出す。`unavailable` に挙げた形式は、並べるが押せない (`player/core.svelte.ts` の `unavailable`)
+ * **エンコードするものは `shown` を全部並べる** (設定の「ライブで使うコーデック」に入っていて、その場で
+ * エンコードできるもの。`player/core.svelte.ts` の `menuCodecs`)。
+ * `unavailable` に挙げた形式は、並べるが押せない (`player/core.svelte.ts` の `unavailable`)
  */
 export function liveCodecs(opts: {
   icon: IconShape;
   /** メニューで選んでいるもの */
   choice: LiveChoice;
-  /** 並べる、エンコードするもの (`player/core.svelte.ts` の `menuCodec`)。null なら並べない */
-  shown: LiveCodec | null;
+  /** 並べる、エンコードするもの (`player/core.svelte.ts` の `menuCodecs`)。空なら並べない */
+  shown: readonly LiveCodec[];
   /** いま決まっている形式 (自動の行の値に添える) */
   format: LiveFormat;
   /** 回線に合わせて下げた段 (`player/core.svelte.ts` の `step`)。自動の行の値に高さを添える (「自動 (H.264 540p)」)。省くと 0 */
@@ -97,7 +98,7 @@ export function liveCodecs(opts: {
   onselect: (choice: LiveChoice) => void;
 }): SettingChoice {
   const broadcast = opts.broadcast ?? "mpeg2";
-  const codecs = LIVE_CODECS.filter((c) => c.id === opts.shown);
+  const codecs = LIVE_CODECS.filter((c) => opts.shown.includes(c.id));
   return {
     id: "codec",
     label: "コーデック",
@@ -347,7 +348,7 @@ export function liveCodec(
   icon: IconShape,
   player: {
     choice: LiveChoice;
-    shown: LiveCodec | null;
+    shown: readonly LiveCodec[];
     format: LiveFormat;
     step: Step;
     broadcast: BroadcastCodec;

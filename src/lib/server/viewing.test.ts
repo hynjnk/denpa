@@ -21,6 +21,7 @@ const { audioArgs } = await import("./live");
 const {
   askedFormat,
   autoFormat,
+  enabledLiveCodecs,
   liveAudioOnly,
   liveStart,
   parseFormats,
@@ -67,19 +68,29 @@ describe("観るときの決まり (画面の load と GET /api/playback/options
     ).toEqual({
       indoor: false,
       liveCodecs: ["hevc", "h264"],
-      hidden: ["av1", "h264"],
+      hidden: ["av1"],
       hevc: true,
     });
   });
 
-  test("GPU で AV1 もエンコードできれば、テレビのアプリには H.265 と H.264 を外させる", () => {
+  test("GPU で AV1 もエンコードできれば、テレビのアプリには何も外させない", () => {
     const options = viewingOptions(new URL("https://dp.example.com/live"), [
       "av1",
       "hevc",
       "h264",
     ]);
-    expect(options.hidden).toEqual(["hevc", "h264"]);
+    expect(options.hidden).toEqual([]);
     expect(options.hevc).toBe(true);
+  });
+
+  test("ライブで使うコーデックは設定で絞れる。H.264 だけなら AV1 と H.265 を出さない", () => {
+    saveSettings({ liveCodecs: ["h264"] });
+    expect(enabledLiveCodecs()).toEqual(["h264"]);
+    // AV1 は GPU が無くてもソフトウェアで候補になる
+    saveSettings({ liveCodecs: ["av1", "h264"] });
+    expect(enabledLiveCodecs()).toContain("av1");
+    expect(enabledLiveCodecs()).toContain("h264");
+    saveSettings({ liveCodecs: ["av1", "hevc", "h264"] });
   });
 });
 

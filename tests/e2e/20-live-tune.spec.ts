@@ -826,7 +826,7 @@ test.describe("ライブ視聴", () => {
     await expect(page.getByTestId("live-controls")).toBeVisible();
     await openSettings(page, "live");
     await page.getByTestId("live-codec").click();
-    // どれも再生できなければ、その場でエンコードできるものの先頭 (GPU が無いので H.264) を並べる
+    // どれも再生できなくても、設定で選んだもの (GPU が無ければ AV1 のソフトウェアと H.264) を並べる
     await expect(
       page.locator('[data-testid="live-codec-option"][data-codec="h264"]'),
     ).toBeVisible();

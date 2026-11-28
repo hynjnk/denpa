@@ -10,7 +10,8 @@ import { LIVE_CODECS, type LiveCodec } from "./live";
 
 /**
  * メニューで選んだもの。`auto` は端末と開いた場所 (家の中か) に合わせる (`autoCodec`)。
- * `raw` は放送のまま (MPEG-2 の局は MPEG-2、4K の局は HEVC。`BroadcastCodec`)。エンコードするものはメニューに 1 つだけ並ぶ (`shownCodec`)。
+ * `raw` は放送のまま (MPEG-2 の局は MPEG-2、4K の局は HEVC。`BroadcastCodec`)。エンコードするものは、
+ * 設定の「ライブで使うコーデック」に入っていて、その端末で再生できるものを全部メニューに並べる。
  * ライブは**端末ごとに覚える** (`LAST_COOKIE` の `choice`)
  */
 export type LiveChoice = "auto" | LiveCodec | "raw";
@@ -37,40 +38,31 @@ export function broadcastFormat(broadcast: BroadcastCodec): LiveFormat {
 
 /**
  * **録画の観る画面のメニューに並べないコーデック** (`ts/playback.ts` の `codecChoices`)。外すのはメニューだけで、
- * 自動は今までどおり選ぶ。ライブと追っかけのメニューは、サーバがその場でエンコードできるもので決める (`shownCodec`・`hiddenCodecs`)
+ * 自動は今までどおり選ぶが、候補は設定の「ライブで使うコーデック」と、サーバがその場でエンコードできるものの
+ * 交わりだけにする (`hiddenCodecs`・`server/viewing.ts` の `enabledLiveCodecs`)
  */
 export const WATCH_HIDDEN_CODECS = ["h264", "hevc"] as const;
 
 /**
- * **ライブと追っかけのメニューに並べる、エンコードするコーデック (1 つだけ)。** サーバがその場でエンコードできる並び
- * (`live`。`server/live.ts` の `liveRealtime`。AV1 → H.265 → H.264 のうち GPU でエンコードできるものと、ソフトウェアの H.264) の先頭から、
- * この端末で再生できるもの (`plays`)。どれも再生できなければ先頭 (押すと代わりの形式に替えて断り書きを出す)。並びが空なら null。
- * その画面で出せない形式 (追っかけ・互換モード・4K の局の H.265) は、呼ぶ側が `live` から外して渡す
- */
-export function shownCodec(
-  live: readonly LiveCodec[],
-  plays: (codec: LiveCodec) => boolean,
-): LiveCodec | null {
-  return live.find(plays) ?? live[0] ?? null;
-}
-
-/**
  * **テレビのアプリのメニューから外すもの** (`GET /api/playback/options` の `hidden`)。エンコードするコーデックのうち、
- * サーバがその場でエンコードできる並び (`live`) の先頭以外。アプリは端末で再生できるかを見ずにこれを外す
+ * 設定で選ばれていない・その場でエンコードできないもの (`live` に無いもの)。アプリは端末で再生できるかを見ずにこれを外す
  */
 export function hiddenCodecs(live: readonly LiveCodec[]): LiveCodec[] {
-  return LIVE_CODECS.map((codec) => codec.id).filter((id) => id !== live[0]);
+  return LIVE_CODECS.map((codec) => codec.id).filter(
+    (id) => !live.includes(id),
+  );
 }
 
 /**
- * **覚えていた選択のうち、いま使うもの。** エンコードするものは、いまメニューに並んでいるもの (`shown`) と同じときだけ使い、
- * 違えば自動として扱う (GPU が変わった・前のバージョンで選んだ・4K の局を開いた)。覚えた値は書き換えないので、また並べば選んだものに戻る
+ * **覚えていた選択のうち、いま使うもの。** エンコードするものは、いまメニューに並んでいるもの (`shown`) に
+ * 入っているときだけ使い、違えば自動として扱う (GPU が変わった・設定で外した・前のバージョンで選んだ・4K の局を開いた)。
+ * 覚えた値は書き換えないので、また並べば選んだものに戻る
  */
 export function keptChoice(
   choice: LiveChoice,
-  shown: LiveCodec | null,
+  shown: readonly LiveCodec[],
 ): LiveChoice {
-  return choice === "auto" || choice === "raw" || choice === shown
+  return choice === "auto" || choice === "raw" || shown.includes(choice)
     ? choice
     : "auto";
 }

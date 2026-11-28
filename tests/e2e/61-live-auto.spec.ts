@@ -33,7 +33,7 @@ test.describe("ライブの自動", () => {
     await syncEpg(request);
   });
 
-  test("家の中で開くと MPEG-2 で観る。メニューは自動・エンコードするもの 1 つ・MPEG-2 の順 (GPU が無いので H.264)", async ({
+  test("家の中で開くと MPEG-2 で観る。メニューは自動・設定で選んだもの・MPEG-2 の順 (GPU が無くても AV1 はソフトウェアで並ぶ)", async ({
     page,
   }) => {
     await openLive(page);
@@ -46,12 +46,12 @@ test.describe("ライブの自動", () => {
     await openSettings(page, "live");
     await page.getByTestId("live-codec").click();
     const options = page.getByTestId("live-codec-option");
-    await expect(options).toHaveCount(3);
+    await expect(options).toHaveCount(4);
     expect(
       await options.evaluateAll((items) =>
         items.map((item) => item.getAttribute("data-codec")),
       ),
-    ).toEqual(["auto", "h264", "mpeg2"]);
+    ).toEqual(["auto", "av1", "h264", "mpeg2"]);
     await expect(
       page.locator('[data-testid="live-codec-option"][data-codec="auto"]'),
     ).toHaveAttribute("aria-checked", "true");
@@ -293,15 +293,15 @@ test.describe("ライブの自動", () => {
     await expect(page.getByTestId("saved-result")).toBeVisible();
   });
 
-  test("観るときの決まりを API で返す (127.0.0.1 は家の中。GPU が無いのでその場でエンコードできるのは H.264 だけで、AV1 と H.265 を外させる)", async ({
+  test("観るときの決まりを API で返す (127.0.0.1 は家の中。GPU が無くても AV1 はソフトウェアで候補、H.265 だけ外す)", async ({
     request,
   }) => {
     const res = await request.get("/api/playback/options");
     expect(res.headers()["cache-control"]).toBe("no-store");
     expect(await res.json()).toEqual({
       indoor: true,
-      liveCodecs: ["h264"],
-      hidden: ["av1", "hevc"],
+      liveCodecs: ["av1", "h264"],
+      hidden: ["hevc"],
       hevc: false,
     });
   });

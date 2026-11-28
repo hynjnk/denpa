@@ -9,8 +9,14 @@ config.dbPath = join(
   "denpa.db",
 );
 
-const { normalizePostalCode, parseCodecs, saveSettings, settings, store } =
-  await import("./settings");
+const {
+  normalizePostalCode,
+  parseCodecs,
+  parseLiveCodecs,
+  saveSettings,
+  settings,
+  store,
+} = await import("./settings");
 
 /*
  * **コーデックは複数選べる。** 両方選ぶと 1 本の録画を AV1 と H.264 でエンコードする
@@ -48,6 +54,34 @@ describe("コーデックの選択", () => {
       codecs: [],
       encode: false,
     });
+  });
+});
+
+/*
+ * **ライブで使うコーデックは録画とは別。** 入れるまでは全部 (その場でエンコードできるものはすべて候補)。
+ * 何も選ばなければ空で、`enabledLiveCodecs` が H.264 に戻す
+ */
+describe("ライブで使うコーデックの選択", () => {
+  test("入れるまでは全部。並びは録画と同じ AV1 → H.265 → H.264", () => {
+    expect(parseLiveCodecs(undefined)).toEqual(["av1", "hevc", "h264"]);
+    expect(settings().liveCodecs).toEqual(["av1", "hevc", "h264"]);
+  });
+
+  test("1 つだけ・複数・none を読める", () => {
+    expect(parseLiveCodecs("h264")).toEqual(["h264"]);
+    expect(parseLiveCodecs("h264,av1")).toEqual(["av1", "h264"]);
+    expect(parseLiveCodecs("none")).toEqual([]);
+    expect(parseLiveCodecs("")).toEqual([]);
+    expect(parseLiveCodecs("av1,vp9")).toEqual(["av1"]);
+  });
+
+  test("録画のコーデックとは別に保存する", () => {
+    expect(
+      saveSettings({ codecs: ["av1"], liveCodecs: ["h264"] }),
+    ).toMatchObject({ codecs: ["av1"], liveCodecs: ["h264"] });
+    expect(settings().liveCodecs).toEqual(["h264"]);
+    expect(saveSettings({ liveCodecs: [] }).liveCodecs).toEqual([]);
+    saveSettings({ liveCodecs: ["av1", "hevc", "h264"] });
   });
 });
 

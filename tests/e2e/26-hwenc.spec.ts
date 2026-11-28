@@ -64,11 +64,14 @@ test.describe("GPU でエンコードする", () => {
     // ライブは録画と別に選ぶ (列の見出し「ライブ」)。録画の割り振りはライブに効かない
     await expect(page.getByTestId("live-hw-av1")).toHaveValue("every");
     await expect(page.getByTestId("live-hw-h264")).toHaveValue("every");
-    // H.265 のライブの欄は「ソフトウェア」の代わりに「使わない」(ライブで H.265 を出さない)
+    // H.265 のライブの欄に「ソフトウェア」は無い (GPU だけ)。ライブで使うかは「使う」のチェックで選ぶ
     await expect(page.getByTestId("live-hw-hevc")).toHaveValue("every");
     await expect(
       page.getByTestId("live-hw-hevc").locator('option[value="software"]'),
-    ).toHaveText("使わない");
+    ).toHaveCount(0);
+    await expect(page.getByTestId("live-codec-av1")).toBeChecked();
+    await expect(page.getByTestId("live-codec-hevc")).toBeChecked();
+    await expect(page.getByTestId("live-codec-h264")).toBeChecked();
     await page.getByTestId("live-hw-av1").selectOption(d129 as string);
     await page.getByTestId("live-hw-h264").selectOption("software");
     await expect(page.getByTestId("saved-result")).toBeVisible();

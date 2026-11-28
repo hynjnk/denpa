@@ -86,11 +86,12 @@
         <!--
           **コーデックごとに、エンコーダ (ソフトウェア・GPU) を横に置く。録画とライブで別々に選ぶ** (列の見出し「録画」「ライブ」)。
           選べるのは、そのコーデックを GPU でエンコードできるデバイスがあるときだけ。持ち方はデバイス × 方式 × コーデックのまま
-          (`chooseHw`。録画は `hwAllow`、ライブは `liveHwAllow`)。追っかけと録画のその場の変換もライブの列を使う。チェックを外したコーデックもライブは使うので、
-          選ぶ欄はチェックと関係なく出しておく。
+          (`chooseHw`。録画は `hwAllow`、ライブは `liveHwAllow`)。追っかけと録画のその場の変換もライブの列を使う。
+          **録画のチェック (`codecs`) とライブのチェック (`liveCodecs`) は別。** ライブは「使う」の列にチェックしたものだけを
+          メニューと「自動」に使う (`server/viewing.ts` の `enabledLiveCodecs`)。チェックと関係なくエンコーダの欄は出す。
           **H.265 は GPU でだけエンコードする**ので、行ごと GPU を確かめてから出し、エンコーダに
-          「ソフトウェア」を置かない (録画で外すならチェックを外す)。ライブの列は「ソフトウェア」の代わりに「使わない」を置く。
-          選ぶとライブで H.265 を出さない (`live.liveHevc`)。行を出したときだけ `codecsShown` を送る。
+          「ソフトウェア」を置かない (録画から外すならチェックを外す)。ライブの H.265 も GPU のときだけ。
+          ライブの列に「使わない」は置かず、「使う」のチェックで外す。行を出したときだけ `codecsShown` を送る。
           確かめている最中や GPU が無いときに保存しても、H.265 のチェックは前のまま (saveEncoding)
         -->
         {#snippet codecRow(
@@ -171,20 +172,42 @@
                 "ライブ",
                 `live-hw-${codec}`,
                 recording.liveHwAllow,
-                gpuOnly ? "使わない" : "ソフトウェア",
+                gpuOnly ? null : "ソフトウェア",
               )}
+              <!--
+                **ライブで使うか。** 録画のチェック (`codecs`) とは別。ここにチェックしたものだけを
+                ライブのメニューと「自動」に使う (`server/viewing.ts` の `enabledLiveCodecs`)。
+                H.265 の行は GPU を確かめ終えてからしか出ない (無いときは前のチェックのまま)
+              -->
+              <label class="check live-check">
+                <input
+                  type="checkbox"
+                  name="liveCodecs"
+                  value={codec}
+                  checked={recording.liveCodecs.includes(codec)}
+                  aria-label={`${label} をライブで使う`}
+                  data-testid={`live-codec-${codec}`}
+                />
+                <span class="live-check-label">ライブで使う</span>
+              </label>
             {/await}
           </div>
         {/snippet}
         <fieldset class="field">
           <span class="field-label">映像コーデック</span>
+          <!-- この画面がライブのチェックも送ったことの印。古い画面 (ライブのチェックを知らない) からの保存で、
+               ライブの設定を空にしないため (`saveEncoding`) -->
+          <input type="hidden" name="liveCodecsShown" value="1" />
           <div class="codecs">
             {#await data.hw then hw}
-              {#if hw.devices.length > 0}
-                <span class="encoder-head"></span>
-                <span class="encoder-head">録画</span>
-                <span class="encoder-head">ライブ</span>
-              {/if}
+              <span class="encoder-head"></span>
+              <span class="encoder-head"
+                >{hw.devices.length > 0 ? "録画" : ""}</span
+              >
+              <span class="encoder-head"
+                >{hw.devices.length > 0 ? "ライブ" : ""}</span
+              >
+              <span class="encoder-head">使う</span>
             {/await}
             {#each CODECS as { codec, label, gpuOnly } (codec)}
               {#if gpuOnly}
@@ -232,8 +255,9 @@
                     (H.265 はソフトウェアでエンコードしません)。
                   </p>
                   <p>
-                    エンコーダは録画とライブで別々に選べます。追っかけと、録画を別の形式で観るときの変換もライブのエンコーダを使います
-                    (チェックを外したコーデックも)。MPEG-2 のデコードまで GPU
+                    エンコーダは録画とライブで別々に選べます。追っかけと、録画を別の形式で観るときの変換もライブのエンコーダを使います。
+                    ライブで使うコーデックは「使う」の列で選びます。MPEG-2
+                    のデコードまで GPU
                     でできるデバイスでは、ライブはデコードとインターレース解除も
                     GPU で処理します。
                   </p>
@@ -286,6 +310,20 @@
               {/snippet}
             </Lead>
           {/if}
+          <Lead>
+            ライブで使うコーデックは「使う」の列で選びます
+            {#snippet more()}
+              <p>
+                チェックしたものだけを、ライブのコーデックのメニューと「自動」に使います。H.264
+                だけにすると、外から見るときも H.264 を使います。
+              </p>
+              <p>
+                AV1 と H.264 は GPU
+                が無ければソフトウェアでエンコードします。H.265 は GPU
+                が要ります (無いときは行が出ません)。
+              </p>
+            {/snippet}
+          </Lead>
         </fieldset>
         <!--
           その場で変換する本数の上限 (`server/transcode.ts`)。既定が GPU の有無で変わるので、
@@ -415,6 +453,14 @@
   .codec-row > :not(.check) {
     margin-inline-start: 1.75rem;
   }
+  /* ライブで使うかのチェックは、狭い幅ではライブの欄の下に字を添えて置く */
+  .codec-row > .live-check {
+    margin-inline-start: 1.75rem;
+  }
+  .live-check-label {
+    font-size: var(--dp-text-sm);
+    color: var(--dp-muted);
+  }
   .encoder-head {
     display: none;
   }
@@ -431,7 +477,7 @@
   @container (min-width: 40rem) {
     .codecs {
       display: grid;
-      grid-template-columns: max-content max-content max-content;
+      grid-template-columns: max-content max-content max-content max-content;
       align-items: center;
       gap: var(--dp-space-2) var(--dp-space-3);
     }
@@ -442,13 +488,17 @@
     .codec-row > .check {
       grid-column: 1;
     }
+    .codec-row > .live-check {
+      grid-column: 4;
+    }
     .codec-row > :not(.check) {
       margin-inline-start: 0;
     }
     .encoder-head {
       display: block;
     }
-    .encoder-caption {
+    .encoder-caption,
+    .live-check-label {
       display: none;
     }
   }

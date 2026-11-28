@@ -228,7 +228,7 @@ test.describe("ライブ視聴", () => {
     await channels.first().click();
     await expect(page.getByTestId("live-title")).toBeVisible();
 
-    // GPU が無いので、メニューに並ぶエンコードするものは H.264。選べば自動ではなくなる
+    // GPU が無いので、メニューに並ぶエンコードするものは AV1 (ソフトウェア) と H.264。H.264 を選べば自動ではなくなる
     const codec = page.getByTestId("live-codec");
     await wakeControls(page, "live-frame");
     await pickCodec(page, "live", "h264");

@@ -419,6 +419,8 @@ export async function setRecording(
   patch: {
     /** エンコードするコーデック。いくつもエンコードするなら `["av1", "hevc", "h264"]`、エンコードしないなら `[]`。省けば av1 */
     codecs?: string[];
+    /** ライブで使うコーデック。省けば前のまま */
+    liveCodecs?: string[];
     keepOriginal?: boolean;
     /** その場で変換する本数の上限 (空は自動)。省けば前のまま */
     transcodeLimit?: string;
@@ -435,6 +437,10 @@ export async function setRecording(
   for (const codec of chosen) encoding.append("codecs", codec);
   // H.265 の行を出した画面から送ったことにする (出していない画面から来ると、H.265 のチェックは前のまま)
   encoding.append("codecsShown", "hevc");
+  if (patch.liveCodecs !== undefined) {
+    encoding.append("liveCodecsShown", "1");
+    for (const codec of patch.liveCodecs) encoding.append("liveCodecs", codec);
+  }
   if (patch.keepOriginal === true) encoding.append("keepOriginal", "on");
   if (patch.transcodeLimit !== undefined)
     encoding.append("transcodeLimit", patch.transcodeLimit);

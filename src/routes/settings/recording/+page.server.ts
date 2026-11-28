@@ -73,6 +73,23 @@ export const actions = {
         ? settings().codecs.includes("hevc")
         : picked.includes(codec),
     );
+    /*
+     * **ライブで使うコーデック** (`liveCodecs`)。録画の `codecs` とは別で、ここに載っているものだけを
+     * ライブのメニューと自動に使う。H.265 の行は録画と同じく GPU を確かめ終えてからしか出ないので、
+     * 出ていない画面から来たときは前のまま。どれも選ばれていなければ H.264 に戻す
+     * (ライブで出せるものが無い状態を作らない)
+     */
+    const pickedLive = form.getAll("liveCodecs").map(String);
+    // この欄を知らない古い画面 (E2E の API・前の版) からの保存では、ライブの設定を変えない
+    const liveShown = form.get("liveCodecsShown") !== null;
+    const liveCodecs = liveShown
+      ? HW_CODECS.filter((codec) =>
+          codec === "hevc" && !shown.includes("hevc")
+            ? settings().liveCodecs.includes("hevc")
+            : pickedLive.includes(codec),
+        )
+      : settings().liveCodecs;
+    if (liveShown && liveCodecs.length === 0) liveCodecs.push("h264");
     // その場で変換する本数の上限。空は自動 (GPU の有無で決める)。欄が無ければ前のまま
     const rawLimit = form.get("transcodeLimit");
     const transcodeLimit =
@@ -118,6 +135,7 @@ export const actions = {
     saveSettings({
       // 並びは HW_CODECS のまま (AV1 → H.265 → H.264)
       codecs,
+      liveCodecs,
       keepOriginal: form.get("keepOriginal") === "on",
       hwAllow,
       liveHwAllow,

@@ -143,9 +143,10 @@ test("GPU が H.265 をエンコードできずに失敗したら、覚えてい
  * **ライブでその場でエンコードできるコーデック** (`liveRealtime`。コーデックのメニューに並べる候補)。AV1 → H.265 → H.264 の順で、
  * GPU に載るもの (ライブの印・最近落ちたか) と、ソフトウェアの H.264。ソフトウェアの AV1 は間に合わないので数えない
  */
-test("GPU が無ければ H.264 だけ。ソフトウェアの AV1 は数えない", () => {
+test("GPU が無ければ H.264 だけ。ソフトウェアの AV1 は選んだときだけ数える", () => {
   saveSettings({ hwAllow: {}, liveHwAllow: {} });
   expect(liveRealtime([])).toEqual(["h264"]);
+  expect(liveRealtime([], true)).toEqual(["av1", "h264"]);
 });
 
 test("VA-API で H.264 と H.265 をエンコードできる GPU (AV1 は無い) なら H.265 → H.264", () => {

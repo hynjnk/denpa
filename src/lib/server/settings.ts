@@ -38,6 +38,14 @@ interface Settings {
    */
   codecs: HwCodec[];
   /**
+   * **ライブ・追っかけで使うコーデックの一覧** (`["av1", "hevc", "h264"]`)。録画の `codecs` とは別。
+   *
+   * ここに載っているものだけを、ライブのコーデックのメニューと「自動」に使う。**H.265 は GPU が要る**
+   * (ソフトウェアのエンコーダが無い)。AV1 と H.264 は GPU が無ければソフトウェアでエンコードする。
+   * `none` や空なら `enabledLiveCodecs` が H.264 に戻す (何も出せない状態を作らない)
+   */
+  liveCodecs: HwCodec[];
+  /**
    * **デバイス (GPU) と方式ごとに、GPU でエンコードしてよいコーデック** (`#lib/hw.js` の HwAllow)。使えるかは
    * 別 (`server/hwenc.ts`) で、エンコードするのは「使える かつ 許されている」もの。いま使えない
    * GPU の印も保存で消さない (挿し直せばそのまま効く。`chooseHw`)。設定の 1 キーに JSON で持つ。
@@ -160,6 +168,15 @@ export function parseCodecs(value: string | undefined): HwCodec[] {
 }
 
 /**
+ * ライブで使うコーデックを読む。**キーが無ければ全部** (今までどおり、その場でエンコードできるものは
+ * すべて候補にする)。`none` や空は空。並びは録画と同じ AV1 → H.265 → H.264 に揃える
+ */
+export function parseLiveCodecs(value: string | undefined): HwCodec[] {
+  const raw = (value ?? HW_CODECS.join(",")).split(",").map((s) => s.trim());
+  return HW_CODECS.filter((codec) => raw.includes(codec));
+}
+
+/**
  * `hwAllow`・`liveHwAllow` を読む。壊れていれば空 (= 全部よい)。デバイスごとに `{ vaapi: [...], rkmpp: [...], nvenc: [...], qsv: [...], amf: [...], videotoolbox: [...], mediacodec: [...] }`。
  * 書かれていない方式は空。方式はデバイスごとに決まっていて (`/dev/dri/*` は VA-API、
  * `/dev/mpp_service` は Rockchip MPP、`/dev/nvidia0` などは NVENC、Windows の `qsv0` は QSV、`amf0` は AMF、Mac の `videotoolbox` は VideoToolbox、Android の `mediacodec` は MediaCodec)、そのデバイスで使えない方式の印は何にも効かない
@@ -189,6 +206,7 @@ function parseHwAllow(value: string | undefined): HwAllow {
 /** `settings()` が読むキー。1 回のクエリでまとめて読む */
 const SETTING_KEYS = [
   "codec",
+  "liveCodecs",
   "hwAllow",
   "liveHwAllow",
   "keepOriginal",
@@ -223,6 +241,7 @@ export function settings(): Settings {
   return {
     codec: primary,
     codecs,
+    liveCodecs: parseLiveCodecs(stored("liveCodecs")),
     hwAllow: parseHwAllow(stored("hwAllow")),
     liveHwAllow: parseHwAllow(stored("liveHwAllow")),
     encode: codecs.length > 0,
@@ -261,17 +280,26 @@ function saveRaw(
 }
 
 /**
- * 設定を書く。**コーデックの選択は `codecs` で渡す** (設定の表の `codec` にカンマ区切りで書く。どれも選ばなければ `none`)。
+ * 設定を書く。**録画のコーデックの選択は `codecs`、ライブは `liveCodecs` で渡す**
+ * (設定の表の `codec`・`liveCodecs` にカンマ区切りで書く。どれも選ばなければ `none`)。
  * `codec` (主) と `encode` は `codecs` から決まるだけなので書かない
  */
 export function saveSettings({
   codecs,
+  liveCodecs,
   ...rest
 }: Partial<Omit<Settings, "encode" | "codec">>): Settings {
   const at = now();
   orm().transaction((tx) => {
     if (codecs !== undefined)
       saveRaw(tx, "codec", codecs.length > 0 ? codecs.join(",") : "none", at);
+    if (liveCodecs !== undefined)
+      saveRaw(
+        tx,
+        "liveCodecs",
+        liveCodecs.length > 0 ? liveCodecs.join(",") : "none",
+        at,
+      );
     for (const [key, value] of Object.entries(rest)) {
       if (value === undefined) continue;
       // デバイスごとの GPU の設定と NG ワードの並びは JSON。自動 (null) は空。ほかは文字列で足りる
