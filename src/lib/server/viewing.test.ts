@@ -331,6 +331,36 @@ describe("形式をサーバに選ばせる (codec=auto)", () => {
     expect(askedFormat(at(""), "chase")).toEqual({ codec: "h264", rung: 0 });
   });
 
+  test("設定の「ライブで使うコーデック」に無いものを明示されたら、使える最初のものに戻す", () => {
+    const at = (query: string) => new URL(`http://192.168.1.20/x?${query}`);
+    saveSettings({ liveCodecs: ["h264"] });
+    expect(askedFormat(at("codec=av1"), "live")).toEqual({
+      codec: "h264",
+      rung: 0,
+    });
+    expect(askedFormat(at("codec=h264"), "live")).toEqual({
+      codec: "h264",
+      rung: 0,
+    });
+    // H.265 は設定に無ければ H.264 (GPU があっても同じ)
+    expect(askedFormat(at("codec=hevc"), "live")).toEqual({
+      codec: "h264",
+      rung: 0,
+    });
+    // 4K の局の H.265 は放送のままの詰め替えなので、設定とは無関係に通す
+    expect(askedFormat(at("codec=hevc"), "live", {}, "hevc")).toEqual({
+      codec: "hevc",
+      rung: 0,
+    });
+    // H.264 を外して AV1 だけなら、H.264 の明示も AV1 に戻す
+    saveSettings({ liveCodecs: ["av1"] });
+    expect(askedFormat(at("codec=h264"), "live")).toEqual({
+      codec: "av1",
+      rung: 0,
+    });
+    saveSettings({ liveCodecs: ["av1", "hevc", "h264"] });
+  });
+
   test("HTTP のライブの音声だけは段を保つ (liveAudioOnly)。WebSocket の codec: audio と同じく音声だけを 96k に下げる", () => {
     const at = (query: string) => new URL(`http://192.168.1.20/x?${query}`);
     expect(liveAudioOnly(at("audio=only&rung=2&codec=av1"))).toEqual({

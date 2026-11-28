@@ -39,7 +39,7 @@ export function broadcastFormat(broadcast: BroadcastCodec): LiveFormat {
 /**
  * **録画の観る画面のメニューに並べないコーデック** (`ts/playback.ts` の `codecChoices`)。外すのはメニューだけで、
  * 自動は今までどおり選ぶが、候補は設定の「ライブで使うコーデック」と、サーバがその場でエンコードできるものの
- * 交わりだけにする (`hiddenCodecs`・`server/viewing.ts` の `enabledLiveCodecs`)
+ * 交わりだけにする (`hiddenCodecs`・`server/live.ts` の `enabledLiveCodecs`)
  */
 export const WATCH_HIDDEN_CODECS = ["h264", "hevc"] as const;
 

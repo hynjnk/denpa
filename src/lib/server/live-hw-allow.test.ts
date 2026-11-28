@@ -30,8 +30,14 @@ afterAll(() => {
 });
 
 const { saveSettings, settings } = await import("./settings");
-const { blameLiveHw, liveHevc, liveHwAvailable, liveRealtime, pickLiveHw } =
-  await import("./live");
+const {
+  allowedCodec,
+  blameLiveHw,
+  liveHevc,
+  liveHwAvailable,
+  liveRealtime,
+  pickLiveHw,
+} = await import("./live");
 const { gpuReady } = await import("./transcode");
 const { bootstrap, MIGRATIONS } = await import("./db");
 
@@ -147,6 +153,23 @@ test("GPU が無ければ H.264 だけ。ソフトウェアの AV1 は選んだ�
   saveSettings({ hwAllow: {}, liveHwAllow: {} });
   expect(liveRealtime([])).toEqual(["h264"]);
   expect(liveRealtime([], true)).toEqual(["av1", "h264"]);
+});
+
+/**
+ * **設定に無いコーデックの明示は、使える最初のものに戻す** (`allowedCodec`)。
+ * 画面のメニューには並ばないが、前の版の画面 (ブラウザのキャッシュ) や外の API が明示してくることがある。
+ * 4K の局の H.265 は放送のままの詰め替えなので通す
+ */
+test("設定に無いコーデックの明示は、使える最初のものに戻す。4K の H.265 は通す", () => {
+  saveSettings({ hwAllow: {}, liveHwAllow: {} });
+  saveSettings({ liveCodecs: ["h264"] });
+  expect(allowedCodec("av1", "mpeg2")).toBe("h264");
+  expect(allowedCodec("h264", "mpeg2")).toBe("h264");
+  expect(allowedCodec("hevc", "mpeg2")).toBe("h264");
+  expect(allowedCodec("hevc", "hevc")).toBe("hevc");
+  saveSettings({ liveCodecs: ["av1"] });
+  expect(allowedCodec("h264", "mpeg2")).toBe("av1");
+  saveSettings({ liveCodecs: ["av1", "hevc", "h264"] });
 });
 
 test("VA-API で H.264 と H.265 をエンコードできる GPU (AV1 は無い) なら H.265 → H.264", () => {

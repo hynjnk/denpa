@@ -1335,6 +1335,40 @@ export function liveRealtime(
 }
 
 /**
+ * **設定で選ばれた、ライブで使うコーデック。** 録画の `codecs` とは別 (`settings().liveCodecs`)。
+ *
+ * - H.264 はいつも候補 (GPU が無ければソフトウェア)
+ * - AV1 は選ばれていれば、GPU が無くてもソフトウェア (SVT-AV1) で候補
+ * - H.265 は GPU でエンコードできるときだけ候補 (ソフトウェアのエンコーダが無い)
+ *
+ * 何も残らない (H.265 だけ選んだが GPU が無いなど) なら **H.264 に戻す**。ライブで出せる形式が
+ * 無い状態を作らない (画面の「自動」も、外から来たリクエストも 406 にしない)。
+ * `viewing` (画面の load・`GET /api/playback/options`) と、選局の指示を受けるここ (`attend`) が使う
+ */
+export function enabledLiveCodecs(): LiveCodec[] {
+  const enabled = settings().liveCodecs;
+  const list = liveRealtime(undefined, enabled.includes("av1")).filter(
+    (codec) => enabled.includes(codec),
+  );
+  return list.length > 0 ? list : ["h264"];
+}
+
+/**
+ * **明示されたコーデックが設定の「ライブで使うコーデック」に無ければ、使える最初のものに戻す**
+ * (選局の `attend`・HTTP の `viewing.askedFormat`)。画面のメニューには並ばないが、前の版の画面
+ * (ブラウザのキャッシュ) や外の API が明示してくることがある。**4K の局の H.265 は放送のままの
+ * 詰め替えなので、設定とは無関係に通す**
+ */
+export function allowedCodec(
+  codec: LiveCodec,
+  broadcast: BroadcastCodec,
+  allowed: readonly LiveCodec[] = enabledLiveCodecs(),
+): LiveCodec {
+  if (broadcast === "hevc" && codec === "hevc") return codec;
+  return allowed.includes(codec) ? codec : allowed[0] ?? codec;
+}
+
+/**
  * **GPU でエンコードできるかだけを見る** (段を下げるときのコーデック選び `rungCodec`・観る画面の `playback.missingStart`)。
  * `pickLiveHw` と同じ決め方だが、順番 (`liveTurn`) は進めない。見るたびに進めると、実際に起こすエンコードの GPU の振り分けがずれる
  */
@@ -4795,10 +4829,18 @@ export function attend(connection: Connection): void {
       viewer.held = false;
       // 段を下げるなら、コーデックはサーバが選ぶ (`rungCodec`。答えの `tuned` で知らせる)
       const lowered = asked.rung !== 0 && !asked.raw;
+      /*
+       * **設定の「ライブで使うコーデック」に無いもの (H.265 以外) を明示されたら、使える最初のものに戻す。**
+       * H.265 はこの先で、4K の局なら放送のままの詰め替え・MPEG-2 の局なら H.264 に変わる (`chaseForm`) ので、ここでは触らない
+       */
+      const chase =
+        asked.raw || lowered || asked.codec === "hevc"
+          ? asked
+          : { ...asked, codec: allowedCodec(asked.codec, "mpeg2") };
       current = openChase(
         {
-          ...asked,
-          codec: lowered ? rungCodec(asked.playable, true) : asked.codec,
+          ...chase,
+          codec: lowered ? rungCodec(chase.playable, true) : chase.codec,
           rung: lowered ? asked.rung : 0,
         },
         viewer,
@@ -4827,6 +4869,15 @@ export function attend(connection: Connection): void {
     const broadcast: BroadcastCodec =
       transport === "tlv" || asked.broadcast === "hevc" ? "hevc" : "mpeg2";
     /*
+     * **設定の「ライブで使うコーデック」に無いものを明示されたら、使える最初のものに戻す** (`allowedCodec`)。
+     * 画面のメニューには並ばないが、前の版の画面 (ブラウザのキャッシュ) や外の API が明示してくることがある。
+     * 4K の局の H.265 は放送のままの詰め替えなので、設定とは無関係に通す
+     */
+    const tune =
+      asked.raw || asked.codec === "audio"
+        ? asked
+        : { ...asked, codec: allowedCodec(asked.codec, broadcast) };
+    /*
      * **H.265 を出せなければ H.264 にする** (`liveHevc`。GPU が無い・印を外した・最近落ちた)。画面は答え (`tuned`) の
      * コーデックで受け取るので、そのまま観られる。替えたことは断り書きで伝える。
      * 4K の局の放送のままは、放送の HEVC の詰め替え (`liveForm`)
@@ -4834,7 +4885,7 @@ export function attend(connection: Connection): void {
     // 映像の無い局は、どの形式をリクエストされても音声だけ (`AUDIO_FORM`)。段も下げない
     const video = row === undefined || hasVideo(row.service_type);
     const form = video
-      ? liveForm(broadcast, asked.codec, asked.raw)
+      ? liveForm(broadcast, tune.codec, asked.raw)
       : AUDIO_FORM;
     const { downgraded, raw } = form;
     const plain = form.codec;

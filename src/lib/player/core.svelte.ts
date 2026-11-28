@@ -258,7 +258,8 @@ export interface PlaybackOptions {
   hevc?: boolean;
   /**
    * ライブで使うコーデック (AV1 → H.265 → H.264 の順。サーバが決める。`server/viewing.ts` の `liveCodecs`)。
-   * コーデックのメニューには、このうち端末で再生できるものを**全部**並べる (`menuCodecs`)。省くと H.264 だけ
+   * コーデックのメニューには、このうち端末で再生できるものを**全部**並べる (`menuCodecs`)。
+   * **「自動」の候補も、これに入っているものだけ** (`liveEnabled`)。省くと H.264 だけ
    */
   liveCodecs?: readonly LiveCodec[];
 }
@@ -1138,11 +1139,12 @@ export function playbackCore(options: PlaybackCoreOptions) {
 
   /**
    * 段を下げるとき、端末が再生できるコーデック (`TuneCommand.playable`)。受け取れないもの・打ち切ったものは外す。
-   * 互換モードは canvas に描けるもの (`canvasCan`。H.265 は描かない)
+   * **設定の「ライブで使うコーデック」に無いものも外す** (`liveEnabled`)。互換モードは canvas に描けるもの (`canvasCan`。H.265 は描かない)
    */
   function playable(): LiveCodec[] {
     return LIVE_CODECS.map((c) => c.id).filter(
       (id) =>
+        liveEnabled(id) &&
         !rungOff.has(id) &&
         !(id === "av1" && av1GaveUp) &&
         !(id === "hevc" && hevcGaveUp) &&
@@ -2006,8 +2008,18 @@ export function playbackCore(options: PlaybackCoreOptions) {
   }
 
   /**
+   * **設定の「ライブで使うコーデック」に入っているか** (`options.liveCodecs`。サーバが決める。省くと H.264 だけ)。
+   * 「自動」と段を下げたときの候補も、これに入っているものだけにする。4K の局の H.265
+   * (放送のままの詰め替え) は設定とは無関係なので、`hevcCan` だけで決める
+   */
+  function liveEnabled(id: LiveCodec): boolean {
+    return (options.liveCodecs ?? ["h264"]).includes(id);
+  }
+
+  /**
    * **選んでいるものから、リクエストする形式を決める。** 自動なら `autoCodec`。選んだものは使えればそのまま、
    * 使えなければ外と同じ順 (AV1 → H.265 → H.264、互換モードは AV1 → H.264 → MPEG-2) で代わりを探す。何も使えなければ null。
+   * **「自動」の候補は、設定の「ライブで使うコーデック」に入っているものだけ** (`liveEnabled`)。
    * 使えるかは、MPEG-2 はデコードできて打ち切っていないか、AV1・H.265・H.264 は受け取れて (互換モードなら描けて) 打ち切っていないか。
    * H.265 はそのうえで、ライブのエンコーダが GPU のときだけ (`options.hevc`)。互換モードと TS の局の追っかけでは使わない。
    * ライブと追っかけで決め方は同じ (使えない形式を外すだけ)。
@@ -2018,13 +2030,17 @@ export function playbackCore(options: PlaybackCoreOptions) {
     const kind = broadcastKind();
     const can = {
       rawOk: kind === "mpeg2" && rawProblem === null && !rawGaveUp,
-      av1: compat
-        ? !compatGaveUp && compatSupport?.av1 === true
-        : !av1GaveUp && mseCan("av1"),
+      av1:
+        liveEnabled("av1") &&
+        (compat
+          ? !compatGaveUp && compatSupport?.av1 === true
+          : !av1GaveUp && mseCan("av1")),
       hevc: hevcCan(),
-      h264: compat
-        ? !compatGaveUp && compatSupport?.h264 === true
-        : mseCan("h264"),
+      h264:
+        liveEnabled("h264") &&
+        (compat
+          ? !compatGaveUp && compatSupport?.h264 === true
+          : mseCan("h264")),
       compat,
       broadcast: kind,
     };

@@ -19,12 +19,15 @@ import {
 } from "../live-choice";
 import { parseRung, type Rung } from "../rungs";
 import {
+  allowedCodec,
+  enabledLiveCodecs,
   liveHevc,
-  liveRealtime,
   liveRungCodec,
   parsePlayable,
   type rungCodec,
 } from "./live";
+// テストと docs は今までどおり `viewing` から読めるようにする
+export { enabledLiveCodecs } from "./live";
 import { settings } from "./settings";
 
 /** 観るときの決まり。画面の load と `GET /api/playback/options` が同じものを返す */
@@ -46,24 +49,6 @@ interface ViewingOptions {
    * 出せなければ「自動」で選ばない
    */
   hevc: boolean;
-}
-
-/**
- * **設定で選ばれた、ライブで使うコーデック。** 録画の `codecs` とは別 (`settings().liveCodecs`)。
- *
- * - H.264 はいつも候補 (GPU が無ければソフトウェア)
- * - AV1 は選ばれていれば、GPU が無くてもソフトウェア (SVT-AV1) で候補
- * - H.265 は GPU でエンコードできるときだけ候補 (ソフトウェアのエンコーダが無い)
- *
- * 何も残らない (H.265 だけ選んだが GPU が無いなど) なら **H.264 に戻す**。ライブで出せる形式が
- * 無い状態を作らない (画面の「自動」も、外から来たリクエストも 406 にしない)
- */
-export function enabledLiveCodecs(): LiveCodec[] {
-  const enabled = settings().liveCodecs;
-  const list = liveRealtime(undefined, enabled.includes("av1")).filter(
-    (codec) => enabled.includes(codec),
-  );
-  return list.length > 0 ? list : ["h264"];
 }
 
 /**
@@ -195,12 +180,19 @@ export function askedFormat(
     return codec === null ? null : { codec, rung: codec === "raw" ? 0 : rung };
   }
   const hevc = asked === "hevc" && (scene === "live" || broadcast === "hevc");
+  /*
+   * **設定の「ライブで使うコーデック」に無いものは、使える最初のものに戻す** (`live.allowedCodec`)。
+   * H.265 は出せるかを `liveHevc` が設定も見て決めるので、ここでは AV1 と H.264 だけ。
+   * 4K の局の H.265 (放送のままの詰め替え) は設定とは無関係に通す
+   */
   const plain: LiveFormat =
-    asked === "av1" || asked === "raw"
-      ? asked
-      : hevc && (broadcast === "hevc" || (test.hevc ?? liveHevc()))
+    asked === "raw"
+      ? "raw"
+      : hevc && broadcast === "hevc"
         ? "hevc"
-        : "h264";
+        : hevc && (test.hevc ?? liveHevc())
+          ? "hevc"
+          : allowedCodec(asked === "av1" ? "av1" : "h264", broadcast);
   if (plain === "raw") return { codec: "raw", rung: 0 };
   const rung = parseRung(query.get("rung"));
   return {

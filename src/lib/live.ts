@@ -31,7 +31,7 @@ export type LiveCodec = "h264" | "hevc" | "av1";
 /**
  * エンコード方式と名前。並びは小さい順で、コーデックのメニューもこの順 (「自動」のあと。選ぶのは端末の相性だけなので、説明は付けない)。
  * ライブと追っかけのメニューには、設定の「ライブで使うコーデック」に入っていて端末で再生できるものを全部並べる
- * (`server/viewing.ts` の `enabledLiveCodecs`。録画の観る画面は `WATCH_HIDDEN_CODECS` を除いたもの)
+ * (`server/live.ts` の `enabledLiveCodecs`。録画の観る画面は `WATCH_HIDDEN_CODECS` を除いたもの)
  */
 export const LIVE_CODECS: { id: LiveCodec; label: string }[] = [
   { id: "av1", label: CODEC_LABEL.av1 },
