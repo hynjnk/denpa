@@ -14,7 +14,7 @@
 ```text
 ffmpeg ─ TS を 1 回だけデコード ─┬ エンコードする出力: bwdif → scale → エンコーダ → mkv
                                  ├ 映像の出力: scdet → metadata (一時ファイル) → ロゴの枠を切り出す → 標準出力
-                                 └ 音の出力: 主音声に silencedetect → ametadata (一時ファイル) → null
+                                 └ 音の出力: エンコードする音声の 1 本目に silencedetect → ametadata (一時ファイル) → null
 一時ファイル: コマごとの時刻と切れ目の点 / 無音の始まりと終わり   → cm-scan.scanReader
 fd 3:         -progress (エンコードできたコマ数)                             → 進み具合
 ```
@@ -121,7 +121,7 @@ ffmpeg を起動するのは denpa の `cm-run.ts` (CM 検出だけ読むとき)
   (閾値は 100 にしてログは出させない)
 - ロゴの枠は `scdet` のあとで切り出すので、標準出力のコマと書き出しの行は同じ順に並ぶ (`-fps_mode passthrough`。
   数が合わなければロゴは使わない)
-- 無音は主音声に `silencedetect` (16 ビットで ±50 以下が 0.15 秒以上。chapter_exe の既定と同じ大きさ)。
+- 無音はエンコードする音声の 1 本目に `silencedetect` (16 ビットで ±50 以下が 0.15 秒以上。chapter_exe の既定と同じ大きさ)。
   エンコードしながら探すときは、エンコードする音声の 1 本目で測る。先頭の探りの範囲で中身のある音声が無ければ CM は探さない
   ([encode.md](encode.md#宣言だけで中身の無い音声は使わない))
 
