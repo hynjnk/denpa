@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   closeSync,
+  existsSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   rmSync,
@@ -11,7 +13,18 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { concatBytes } from "@danything/arib/bytes";
+import {
+  makeAdtsFrame,
+  parseAdtsHeader,
+  repackStereoAdts,
+} from "@danything/arib/aac";
+import {
+  DUAL_ADTS,
+  dualMonoAsc,
+  msCpeAdts,
+  splitAdtsFrames,
+} from "@danything/arib/audio-test-fixtures";
+import { concatBytes, fromBase64 } from "@danything/arib/bytes";
 import { scanOutputs } from "@danything/arib/cm-scan";
 import { MmtServiceFilter } from "@danything/arib/mmt-service-filter";
 import {
@@ -20,10 +33,18 @@ import {
   programMap,
   stream,
 } from "@danything/arib/synth";
-import { SynthMmtAv } from "@danything/arib/synth-mmt-av";
+import {
+  Bits,
+  FRAME_TICKS,
+  mpeg2Frame,
+  silentAac,
+} from "@danything/arib/synth-av";
+import { latmElement } from "@danything/arib/synth-mmt";
+import { LOAS, SynthMmtAv } from "@danything/arib/synth-mmt-av";
 
 import { config } from "./config";
 import {
+  audioTrackCount,
   buildArgs,
   combineProgress,
   encodeAttempts,
@@ -36,16 +57,44 @@ import {
   findInputFd,
   headSkip,
   inputSkip,
+  prepareEncodeAudio,
   programSpan,
   readInputPos,
   rereadArgs,
   squareSize,
   wayStages,
 } from "./encoder";
+import {
+  buildTs as buildPesTs,
+  type InputPes,
+  packetTimes,
+  probeStreams,
+  type ProbedStream,
+} from "./audio-test-support";
+import { chapterArgs, probeEncodeAudio } from "./cm";
+import { splitDualMonoAudio } from "./dual-mono-audio";
 import { hwBitrate, type HwWay } from "./hwenc";
 import { remuxMmts } from "./mmts";
 import { tsProbe } from "./ts-probe";
 import { HLG_PARAMS } from "./uhd";
+
+function repackedStereoAdts(
+  frame: Uint8Array,
+): { main: Uint8Array; sub: Uint8Array } | null {
+  const result = repackStereoAdts(frame);
+  if (result.kind === "split") return { main: result.main, sub: result.sub };
+  if (result.kind === "stereo")
+    return { main: result.frame, sub: result.frame };
+  return null;
+}
+
+/** 1 つの LATM の AudioMuxElement に LOAS の 3 バイトのヘッダを付ける */
+function loasElement(element: Uint8Array): Uint8Array {
+  const head = new Bits();
+  head.put(0x2b7, 11);
+  head.put(element.length, 13);
+  return concatBytes([head.bytes(), element]);
+}
 
 function argValue(args: string[], key: string): string | undefined {
   const i = args.indexOf(key);
@@ -304,30 +353,245 @@ describe("エンコードの引数 (入れ物・コーデック・字幕・先�
       expect(args).not.toContain("dvdsub");
       expect(argValue(args, "-disposition:s:0")).toBe("default");
       expect(argValue(args, "-c:s:1")).toBeUndefined();
-      expect(argValue(args, "-c:a")).toBe("libopus");
+      expect(argValue(args, "-c:a")).toBe("copy");
     }
   });
 
-  test("デュアルモノは左右を別トラックに分ける", () => {
-    const args = buildArgs("/in.m2ts", "/out.mkv", 2, null);
-    expect(argValue(args, "-filter_complex")).toContain("channelsplit");
-    expect(args).toContain("language=jpn");
-    expect(args).toContain("language=und");
-  });
+  test("音声をコーデックによらず写し、チャンネル数をそろえない", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+      audioTitles: ["主音声", "副音声"],
+    });
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "0:a", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(argValue(args, "-metadata:s:a:0")).toBe("title=主音声");
+    expect(argValue(args, "-metadata:s:a:1")).toBe("title=副音声");
+    expect(argValue(args, "-disposition:a:0")).toBe("default");
 
-  test("デュアルモノの番組に 2 本目の音声があれば、割った 2 本のあとにそのまま足す", () => {
-    const args = buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
-      audioStreams: [0, 1],
-      audioChannels: [undefined, 2],
+    // 使う音声を名指ししても、そのままの並びで写す
+    const picked = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+      audioStreams: [0, 2],
       audioTitles: ["主音声", "副音声", "解説"],
     });
-    expect(argValue(args, "-filter_complex")).toStartWith(
-      "[0:a:0]channelsplit",
+    const pickedMaps = picked.flatMap((a, i) =>
+      a === "-map" ? [picked[i + 1]] : [],
     );
-    expect(args.join(" ")).toContain(
-      "-map [FLm] -map [FRm] -metadata:s:a:0 language=jpn -metadata:s:a:1 language=und -map 0:a:1 -ac:a:2 2",
+    expect(pickedMaps).toEqual(["0:v?", "0:a:0", "0:a:2", "0:s:0?"]);
+    expect(argValue(picked, "-c:a")).toBe("copy");
+    expect(picked.some((a) => a.startsWith("-ac"))).toBe(false);
+    expect(argValue(picked, "-metadata:s:a:1")).toBe("title=解説");
+  });
+
+  test("デュアルモノの音声を 2 本にした TS が無ければ buildArgs は例外にする", () => {
+    expect(() => buildArgs("/in.m2ts", "/out.mkv", 2, null)).toThrow(
+      "デュアルモノの音声を 2 本にできません",
     );
+  });
+
+  test("buildArgs は audioMap の 2 本を別々の名前で写す", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
+      audioTitles: ["主音声", "副音声", "解説"],
+      audioMap: [
+        { input: 0, stream: 0, title: 0 },
+        { input: 0, stream: 1, title: 2 },
+      ],
+    });
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "0:a:0", "0:a:1", "0:s:0?"]);
+    expect(args.filter((a) => a === "-i")).toHaveLength(1);
+    expect(argValue(args, "-metadata:s:a:0")).toBe("title=主音声");
+    expect(argValue(args, "-metadata:s:a:1")).toBe("title=解説");
+    expect(args).not.toContain("title=副音声");
+  });
+
+  test("buildArgs は LATM の sidecar 1 本を写す", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 2, 0.2, "av1", {
+      audioTitles: ["主音声", "副音声"],
+      audioInputs: ["/in.m2ts.latm.audio"],
+      audioMap: [{ input: 1, stream: 0, title: 0 }],
+      videoStart: 0.93,
+      progress: "/dev/null",
+    });
+    const inputs = args.flatMap((a, i) => (a === "-i" ? [args[i + 1]] : []));
+    expect(inputs).toEqual(["/in.m2ts", "/in.m2ts.latm.audio"]);
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(argValue(args, "-metadata:s:a:0")).toBe("title=主音声");
+    expect(args).not.toContain("language=und");
+  });
+
+  test("buildArgs は普通の AAC の sidecar 1 本を写す", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+      audioTitles: ["主音声", "解説"],
+      audioInputs: ["/in.m2ts.aac.audio"],
+      audioMap: [{ input: 1, stream: 0, title: 1 }],
+    });
+    const inputs = args.flatMap((a, i) => (a === "-i" ? [args[i + 1]] : []));
+    expect(inputs).toEqual(["/in.m2ts", "/in.m2ts.aac.audio"]);
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(argValue(args, "-metadata:s:a:0")).toBe("title=解説");
+  });
+
+  test("デュアルモノの番組に 2 本目の音声があれば、写した 2 本のあとにそのまま足す", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
+      audioTitles: ["主音声", "副音声", "解説"],
+      audioInputs: ["/in.m2ts.dual-mono.audio"],
+      audioMap: [
+        { input: 1, stream: 0, title: 0, language: "jpn" },
+        { input: 1, stream: 1, title: 1, language: "und" },
+        { input: 0, stream: 1, title: 2 },
+      ],
+    });
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "1:a:1", "0:a:1", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(argValue(args, "-metadata:s:a:0")).toBe("language=jpn");
+    expect(argValue(args, "-metadata:s:a:1")).toBe("language=und");
     expect(argValue(args, "-metadata:s:a:2")).toBe("title=解説");
+  });
+
+  test("AAC LATM を ADTS に写した TS があれば 2 つ目の入力を写す", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, 0.2, "av1", {
+      audioTitles: ["主音声", "解説"],
+      audioInputs: ["/in.m2ts.latm.audio"],
+      audioMap: [{ input: 1, stream: 0, title: 1 }],
+      videoStart: 0.93,
+      probeLead: 30,
+    });
+    const inputs = args.flatMap((a, i) => (a === "-i" ? [args[i + 1]] : []));
+    expect(inputs).toEqual(["/in.m2ts", "/in.m2ts.latm.audio"]);
+    const ss = args.flatMap((a, i) =>
+      a === "-ss" ? [Number(args[i + 1])] : [],
+    );
+    expect(ss).toHaveLength(2);
+    expect(ss[0]).toBeCloseTo(1.13, 5);
+    expect(ss[1]).toBe(ss[0]);
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(argValue(args, "-metadata:s:a:0")).toBe("title=解説");
+  });
+
+  test("音声だけの TS は元の録画の先頭と捨てる長さを足した絶対時刻で seek する", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, 0.2, "av1", {
+      sourceStart: 10,
+      videoStart: 0.93,
+      audioInputs: ["/in.m2ts.latm.audio"],
+      audioMap: [{ input: 1, stream: 0, title: 0 }],
+    });
+    const firstI = args.indexOf("-i");
+    const sourceArgs = args.slice(0, firstI);
+    expect(Number(argValue(sourceArgs, "-ss"))).toBeCloseTo(1.13, 5);
+    expect(sourceArgs).not.toContain("-seek_timestamp");
+    const secondI = args.indexOf("-i", firstI + 1);
+    const sidecarArgs = args.slice(firstI + 2, secondI);
+    expect(argValue(sidecarArgs, "-seek_timestamp")).toBe("1");
+    expect(Number(argValue(sidecarArgs, "-ss"))).toBeCloseTo(11.13, 5);
+  });
+
+  test("先頭を捨てなくても音声だけの TS は元の先頭の絶対時刻で seek する", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+      sourceStart: 10,
+      audioInputs: ["/in.m2ts.latm.audio"],
+      audioMap: [{ input: 1, stream: 0, title: 0 }],
+    });
+    const firstI = args.indexOf("-i");
+    expect(argValue(args.slice(0, firstI), "-ss")).toBeUndefined();
+    const secondI = args.indexOf("-i", firstI + 1);
+    const sidecarArgs = args.slice(firstI + 2, secondI);
+    expect(argValue(sidecarArgs, "-seek_timestamp")).toBe("1");
+    expect(Number(argValue(sidecarArgs, "-ss"))).toBeCloseTo(10, 5);
+  });
+
+  test("音声を再エンコードする指定を buildArgs に付けない", () => {
+    const dualMap = [
+      { input: 1, stream: 0, title: 0, language: "jpn" },
+      { input: 1, stream: 1, title: 1, language: "und" },
+      { input: 0, stream: 1, title: 2 },
+    ];
+    const cases = [
+      buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+        audioStreams: [0, 1],
+        audioTitles: ["主音声", "副音声"],
+      }),
+      buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
+        audioTitles: ["主音声", "副音声", "解説"],
+        audioInputs: ["/in.m2ts.dual-mono.audio"],
+        audioMap: dualMap,
+      }),
+      buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
+        audioTitles: ["主音声", "副音声", "解説"],
+        audioMap: [
+          { input: 0, stream: 0, title: 0 },
+          { input: 0, stream: 1, title: 2 },
+        ],
+      }),
+      buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+        audioTitles: ["主音声"],
+        audioInputs: ["/in.m2ts.aac.audio"],
+        audioMap: [{ input: 1, stream: 0, title: 0 }],
+      }),
+    ];
+    for (const args of cases) {
+      expect(argValue(args, "-c:a")).toBe("copy");
+      expect(args).not.toContain("libopus");
+      expect(args).not.toContain("aac");
+      expect(args).not.toContain("pcm_s16le");
+      expect(args).not.toContain("flac");
+      expect(args).not.toContain("-filter_complex");
+      expect(args.some((a) => a.startsWith("-ac"))).toBe(false);
+    }
+  });
+
+  test("写した音声の TS があれば 2 つ目の入力を写し、channelsplit と libopus に変換しない", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 2, 0.2, "av1", {
+      audioTitles: ["主音声", "副音声", "解説"],
+      audioInputs: ["/in.m2ts.dual-mono.audio"],
+      audioMap: [
+        { input: 1, stream: 0, title: 0, language: "jpn" },
+        { input: 1, stream: 1, title: 1, language: "und" },
+        { input: 0, stream: 1, title: 2 },
+      ],
+      videoStart: 0.93,
+      probeLead: 30,
+    });
+    const inputs = args.flatMap((a, i) => (a === "-i" ? [args[i + 1]] : []));
+    expect(inputs).toEqual(["/in.m2ts", "/in.m2ts.dual-mono.audio"]);
+    const ss = args.flatMap((a, i) =>
+      a === "-ss" ? [Number(args[i + 1])] : [],
+    );
+    expect(ss).toHaveLength(2);
+    expect(ss[0]).toBeCloseTo(1.13, 5);
+    expect(ss[1]).toBe(ss[0]);
+    expect(args.filter((a) => a === "-probesize")).toHaveLength(2);
+    const secondInput = args.indexOf("/in.m2ts.dual-mono.audio");
+    expect(args[secondInput - 1]).toBe("-i");
+    expect(secondInput).toBeLessThan(args.indexOf("-map"));
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "1:a:1", "0:a:1", "0:s:0?"]);
+    expect(argValue(args, "-c:a")).toBe("copy");
+    expect(args).not.toContain("-c:a:0");
+    expect(args).toContain("language=jpn");
+    expect(args).toContain("language=und");
+    expect(args).toContain("title=主音声");
+    expect(args).toContain("title=副音声");
+    expect(args).toContain("title=解説");
+    expect(argValue(args, "-disposition:a:0")).toBe("default");
+  });
+
+  test("音声が空なら、写した音声の TS が渡されても 2 つ目の入力を開かない", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 2, null, "av1", {
+      audioStreams: [],
+      audioMap: [],
+      audioInputs: ["/in.m2ts.dual-mono.audio"],
+    });
+    expect(args.filter((a) => a === "-i")).toHaveLength(1);
+    expect(args).not.toContain("/in.m2ts.dual-mono.audio");
+    expect(args).not.toContain("-c:a");
+    expect(args).not.toContain("-filter_complex");
   });
 
   test("外した音声があれば、名前は入力の何本目かで引く", () => {
@@ -366,27 +630,13 @@ describe("エンコードの引数 (入れ物・コーデック・字幕・先�
     expect(argValue(args, "-c:s")).toBe("copy");
   });
 
-  test("音声のチャンネル数は番組表の構成にそろえ、探りは本編の開始まで延ばす (#2189)", () => {
+  test("探りは本編の開始まで延ばし、音声を写すのでチャンネル数は変えない (#2189)", () => {
     const args = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
-      audioChannels: [2, undefined],
       probeLead: 30,
     });
-    expect(argValue(args, "-ac:a:0")).toBe("2");
-    expect(args).not.toContain("-ac:a:1");
     expect(argValue(args, "-analyzeduration")).toBe("45000000");
     expect(argValue(args, "-probesize")).toBe("90000000");
-    // 先頭に中身の無い音声を外したときは、入力の何本目で引く
-    const picked = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
-      audioChannels: [1, 6],
-      audioStreams: [1],
-    });
-    expect(argValue(picked, "-ac:a:0")).toBe("6");
-    // 全部使うときは、出す何本目と入力の何本目が同じ
-    const all = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
-      audioChannels: [undefined, 1],
-    });
-    expect(all).not.toContain("-ac:a:0");
-    expect(argValue(all, "-ac:a:1")).toBe("1");
+    expect(args.some((a) => a.startsWith("-ac"))).toBe(false);
   });
 
   /**
@@ -683,8 +933,8 @@ describe("TS で送る 4K の局の録画 (元の TS が入力)", () => {
     expect(maps(args)).toEqual(maps(ts));
     expect(maps(args)).toContain("0:s:0?");
     expect(argValue(args, "-c:s")).toBe("copy");
-    // 音声 (AAC LATM) は TS の局と同じく Opus にエンコードする
-    expect(argValue(args, "-c:a")).toBe("libopus");
+    // 音声 (AAC LATM) は TS の局と同じく再エンコードせずに写す
+    expect(argValue(args, "-c:a")).toBe("copy");
   });
 });
 
@@ -921,9 +1171,7 @@ describe("CM を探しながらエンコードする", () => {
       "-map",
       "0:a",
       "-c:a",
-      "libopus",
-      "-b:a",
-      "256k",
+      "copy",
       "-map",
       "0:s:0?",
       "-c:s",
@@ -1147,6 +1395,361 @@ describe("番組の始まりと、CM 検出をやり直すときの探り", () =
 });
 
 /**
+ * 音声を 1 本ずつ準備する (`prepareEncodeAudio`)。ADTS の普通の AAC は途中のフレームを読み飛ばして
+ * 音声だけの TS に写し、デュアルモノは 2 本のステレオ AAC に分け、AAC LATM は ADTS に写す
+ */
+describe("音声の準備 (prepareEncodeAudio)", () => {
+  const baseDir = mkdtempSync(join(tmpdir(), "denpa-encode-audio-"));
+  afterAll(() => rmSync(baseDir, { recursive: true, force: true }));
+  let files = 0;
+  const temp = (name: string): string => join(baseDir, `${name}-${files++}.ts`);
+
+  test("ADTS・LATM・AAC でない音声を混ぜても、元の順と名前で写し、複数の LATM を 1 回ずつ写す", async () => {
+    const latm = fromBase64(LOAS);
+    const audio: [number, number, Uint8Array][] = [
+      [0x0f, 0x110, silentAac()],
+      [0x11, 0x111, latm],
+      [0x04, 0x112, Uint8Array.of(1, 2, 3, 4)],
+      [0x11, 0x113, latm],
+    ];
+    const source = temp("mixed");
+    writeFileSync(
+      source,
+      buildPesTs(
+        audio.map(([type, pid]) => [type, pid]),
+        audio.map(([, pid, data]) => ({
+          pid,
+          pts: 10 * 90_000,
+          data,
+        })),
+      ),
+    );
+    const sidecars: string[] = [];
+    const prepared = await prepareEncodeAudio({
+      source,
+      tracks: [
+        { index: 0, pid: 0x110, codec: "aac" },
+        { index: 1, pid: 0x111, codec: "aac_latm" },
+        { index: 2, pid: 0x112, codec: "mp2" },
+        { index: 3, pid: 0x113, codec: "aac_latm" },
+      ],
+      dualMono: false,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "unused.dual-mono.audio"),
+      aacPath: (slot) => {
+        const path = join(baseDir, `aac-${slot}.audio`);
+        sidecars.push(path);
+        return path;
+      },
+      latmPath: (slot) => {
+        const path = join(baseDir, `latm-${slot}.audio`);
+        sidecars.push(path);
+        return path;
+      },
+      recordingId: 1,
+    });
+    expect(prepared.canceled).toBe(false);
+    expect(prepared.dropped).toEqual([]);
+    expect(sidecars).toHaveLength(3);
+    expect(new Set(sidecars).size).toBe(3);
+    expect(prepared.inputs).toEqual(sidecars);
+    expect(prepared.map).toEqual([
+      { input: 1, stream: 0, title: 0 },
+      { input: 2, stream: 0, title: 1 },
+      { input: 0, stream: 2, title: 2 },
+      { input: 3, stream: 0, title: 3 },
+    ]);
+    for (const path of sidecars) expect(existsSync(path)).toBe(true);
+  });
+
+  test("普通の AAC は先頭の途中のフレームを読み飛ばして音声だけの TS に写す", async () => {
+    const source = temp("aac-mid-frame");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [[0x0f, 0x110]],
+        [
+          {
+            pid: 0x110,
+            pts: 10 * 90_000,
+            // 先頭に ADTS でないゴミを混ぜる
+            data: concatBytes([Uint8Array.of(0, 0, 0, 1, 2, 3), silentAac()]),
+          },
+        ],
+      ),
+    );
+    const aacPath = join(baseDir, "aac-mid.aac.audio");
+    const prepared = await prepareEncodeAudio({
+      source,
+      tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+      dualMono: false,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "unused.dual-mono.audio"),
+      aacPath: () => aacPath,
+      latmPath: () => join(baseDir, "unused.latm.audio"),
+      recordingId: 1,
+    });
+    expect(prepared.canceled).toBe(false);
+    expect(prepared.dropped).toEqual([]);
+    expect(prepared.sidecars).toEqual([aacPath]);
+    expect(prepared.inputs).toEqual([aacPath]);
+    expect(prepared.map).toEqual([{ input: 1, stream: 0, title: 0 }]);
+    expect(existsSync(aacPath)).toBe(true);
+  });
+
+  test("途中で同期を取り直した AAC の写しは回数を記録し、写せないときは理由を残す", async () => {
+    const source = temp("aac-resync");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [[0x0f, 0x110]],
+        [
+          {
+            pid: 0x110,
+            pts: 10 * 90_000,
+            data: concatBytes([
+              silentAac(),
+              silentAac(),
+              Uint8Array.from([0xff, 0xf1, 0x7c, 0x00, 0x00, 0x00, 0xfc]),
+              silentAac(),
+              silentAac(),
+            ]),
+          },
+        ],
+      ),
+    );
+    const aacPath = join(baseDir, "aac-resync.aac.audio");
+    const prepared = await prepareEncodeAudio({
+      source,
+      tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+      dualMono: false,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "unused-resync.dual-mono.audio"),
+      aacPath: () => aacPath,
+      latmPath: () => join(baseDir, "unused-resync.latm.audio"),
+      recordingId: 1,
+    });
+    expect(prepared.dropped).toEqual([]);
+    expect(
+      prepared.logs.some((message) =>
+        message.text.includes("同期の取り直し 1 回"),
+      ),
+    ).toBe(true);
+
+    const broken = temp("aac-unsupported");
+    writeFileSync(
+      broken,
+      buildPesTs(
+        [[0x0f, 0x110]],
+        [
+          {
+            pid: 0x110,
+            pts: 10 * 90_000,
+            data: Uint8Array.from([1, 2, 3, 4]),
+          },
+        ],
+      ),
+    );
+    const dropped = await prepareEncodeAudio({
+      source: broken,
+      tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+      dualMono: false,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "unused-broken.dual-mono.audio"),
+      aacPath: () => join(baseDir, "aac-broken.aac.audio"),
+      latmPath: () => join(baseDir, "unused-broken.latm.audio"),
+      recordingId: 1,
+    });
+    expect(dropped.map).toEqual([]);
+    expect(dropped.dropped).toEqual([
+      "AAC の音声を写せませんでした (no frames)",
+    ]);
+  });
+
+  test("デュアルモノの LATM は 2 本のステレオに写す 1 回だけで、ADTS への写し直しを重ねない", async () => {
+    const source = temp("dual-latm");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [[0x11, 0x110]],
+        [{ pid: 0x110, pts: 10 * 90_000, data: fromBase64(LOAS) }],
+      ),
+    );
+    const dualPath = join(baseDir, "dual.audio");
+    let latmPaths = 0;
+    const prepared = await prepareEncodeAudio({
+      source,
+      tracks: [{ index: 0, pid: 0x110, codec: "aac_latm" }],
+      dualMono: true,
+      signal: new AbortController().signal,
+      dualMonoPath: dualPath,
+      latmPath: () => {
+        latmPaths++;
+        return join(baseDir, "should-not-exist.audio");
+      },
+      recordingId: 1,
+    });
+    expect(prepared.canceled).toBe(false);
+    expect(prepared.dropped).toEqual([]);
+    expect(latmPaths).toBe(0);
+    expect(prepared.inputs).toEqual([dualPath]);
+    expect(prepared.map).toEqual([
+      { input: 1, stream: 0, title: 0, language: "jpn" },
+      { input: 1, stream: 1, title: 1, language: "und" },
+    ]);
+    expect(existsSync(dualPath)).toBe(true);
+  });
+
+  test("デュアルモノの記録が普通のステレオだったとき、2 本のステレオに写し主音声と副音声にする", async () => {
+    const source = temp("dual-stereo");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [[0x0f, 0x110]],
+        [{ pid: 0x110, pts: 10 * 90_000, data: silentAac() }],
+      ),
+    );
+    const dualPath = join(baseDir, "dual-stereo.dual.audio");
+    const prepared = await prepareEncodeAudio({
+      source,
+      tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+      dualMono: true,
+      signal: new AbortController().signal,
+      dualMonoPath: dualPath,
+      latmPath: () => join(baseDir, "unused.latm.audio"),
+      recordingId: 1,
+    });
+    expect(prepared.inputs).toEqual([dualPath]);
+    expect(prepared.map).toEqual([
+      { input: 1, stream: 0, title: 0, language: "jpn" },
+      { input: 1, stream: 1, title: 1, language: "und" },
+    ]);
+    expect(existsSync(dualPath)).toBe(true);
+    expect(
+      prepared.logs.some((message) =>
+        message.text.includes("2 本のステレオ AAC に写しました"),
+      ),
+    ).toBe(true);
+    const audios = audioTrackCount({ audioMap: prepared.map });
+    expect(audios).toBe(2);
+    const args = chapterArgs("/main.mkv", null, "/out.mkv", {
+      audios,
+      tracks: [{ path: "/late.ts", title: "副音声" }],
+    });
+    expect(argValue(args, "-metadata:s:a:2")).toBe("title=副音声");
+  });
+
+  test("音声の全フレームを無音に置き換えたら replacedAll を立て、一部だけなら立てない", async () => {
+    const dualCases = [
+      { name: "all", frames: [craftedDualFrame(true)], replacedAll: true },
+      {
+        name: "partial",
+        frames: [craftedDualFrame(), craftedDualFrame(true)],
+        replacedAll: false,
+      },
+    ];
+    for (const { name, frames, replacedAll } of dualCases) {
+      const source = temp(`dual-${name}`);
+      writeFileSync(
+        source,
+        buildPesTs(
+          [[0x0f, 0x110]],
+          frames.map((data, i) => ({
+            pid: 0x110,
+            pts: 10 * 90_000 + i * 1920,
+            data,
+          })),
+        ),
+      );
+      const prepared = await prepareEncodeAudio({
+        source,
+        tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+        dualMono: true,
+        signal: new AbortController().signal,
+        dualMonoPath: join(baseDir, `dual-${name}.dual.audio`),
+        latmPath: () => join(baseDir, `unused-${name}.latm.audio`),
+        recordingId: 1,
+      });
+      expect(prepared.replacedAll, name).toBe(replacedAll);
+      expect(prepared.map, name).toHaveLength(2);
+      expect(prepared.dropped, name).toEqual([]);
+    }
+
+    const latm = loasElement(
+      latmElement(new Uint8Array([0xff]), dualMonoAsc()),
+    );
+    const latmSource = temp("latm-all-silent");
+    writeFileSync(
+      latmSource,
+      buildPesTs(
+        [[0x11, 0x111]],
+        [{ pid: 0x111, pts: 10 * 90_000, data: latm }],
+      ),
+    );
+    const latmDual = await prepareEncodeAudio({
+      source: latmSource,
+      tracks: [{ index: 0, pid: 0x111, codec: "aac_latm" }],
+      dualMono: true,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "latm-dual-all-silent.dual.audio"),
+      latmPath: () => join(baseDir, "unused-latm-dual.audio"),
+      recordingId: 1,
+    });
+    expect(latmDual.replacedAll).toBe(true);
+    expect(latmDual.map).toHaveLength(2);
+    expect(
+      latmDual.logs.some(
+        (message) =>
+          message.level === "warn" &&
+          message.text.includes("無音に置き換えました"),
+      ),
+    ).toBe(true);
+
+    const latmNormal = await prepareEncodeAudio({
+      source: latmSource,
+      tracks: [{ index: 0, pid: 0x111, codec: "aac_latm" }],
+      dualMono: false,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "unused-latm-normal.dual.audio"),
+      latmPath: () => join(baseDir, "latm-normal-all-silent.latm.audio"),
+      recordingId: 1,
+    });
+    expect(latmNormal.replacedAll).toBe(true);
+    expect(latmNormal.map).toEqual([{ input: 1, stream: 0, title: 0 }]);
+  });
+
+  test("音声の読み取りに失敗したら ioError を立て、対応しない形式と分ける", async () => {
+    const prepared = await prepareEncodeAudio({
+      source: join(baseDir, "missing.ts"),
+      tracks: [{ index: 0, pid: 0x110, codec: "aac" }],
+      dualMono: true,
+      signal: new AbortController().signal,
+      dualMonoPath: join(baseDir, "missing.dual.audio"),
+      latmPath: () => join(baseDir, "missing.latm.audio"),
+      recordingId: 1,
+    });
+    expect(prepared.ioError).not.toBeNull();
+    expect(prepared.map).toEqual([]);
+    expect(prepared.sidecars).toEqual([]);
+  });
+
+  test("複数の音声だけの入力を audioMap の順に map する", () => {
+    const args = buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", {
+      audioTitles: ["主音声", "副音声", "解説"],
+      audioInputs: ["/in.a.ts", "/in.b.ts"],
+      audioMap: [
+        { input: 1, stream: 0, title: 0 },
+        { input: 2, stream: 0, title: 1 },
+        { input: 0, stream: 2, title: 2 },
+      ],
+    });
+    const maps = args.flatMap((a, i) => (a === "-map" ? [args[i + 1]] : []));
+    expect(maps).toEqual(["0:v?", "1:a:0", "2:a:0", "0:a:2", "0:s:0?"]);
+    expect(argValue(args, "-metadata:s:a:1")).toBe("title=副音声");
+  });
+});
+
+/**
  * 本物の ffmpeg で、4K の局の録画をエンコードする。偽の放送と同じ素材 (HEVC Main10 と AAC。`synth-mmt-av`) を録画と同じく
  * 1 局に絞って書き、詰め替えた MP4 (`mmts.remuxMmts`) を `buildArgs` の引数でエンコードする。入っていない所 (CI の単体) では飛ばす
  */
@@ -1169,29 +1772,29 @@ test.skipIf(ffmpeg === null || ffprobeBin === null)(
     );
     const remuxed = join(dir, "a.mmts.remux.mp4");
     expect((await remuxMmts(source, 301, remuxed)).wrote).toBe(true);
+    expect(
+      (await probeEncodeAudio(remuxed)).map((audio) => audio.codec),
+    ).toEqual(["aac"]);
 
     const encode = (codec: "av1" | "h264") => {
       const output = join(dir, `${codec}.mkv`);
-      const done = Bun.spawnSync([
-        ffmpeg!,
-        "-v",
-        "error",
-        ...buildArgs(remuxed, output, 1, null, codec, {
-          uhd: true,
-          smoothMotion: true,
-          progress: "/dev/null",
-        }),
-      ]);
+      const args = buildArgs(remuxed, output, 1, null, codec, {
+        uhd: true,
+        smoothMotion: true,
+        audioStreams: [0],
+        progress: "/dev/null",
+      });
+      expect(argValue(args, "-c:a")).toBe("copy");
+      expect(args).not.toContain("libopus");
+      const done = Bun.spawnSync([ffmpeg!, "-v", "error", ...args]);
       if (done.exitCode !== 0) console.error(done.stderr.toString());
       expect(done.exitCode).toBe(0);
       const probed = Bun.spawnSync([
         ffprobeBin!,
         "-v",
         "error",
-        "-select_streams",
-        "v:0",
         "-show_entries",
-        "stream=codec_name,pix_fmt,height,color_transfer,color_primaries",
+        "stream=codec_type,codec_name,pix_fmt,height,color_transfer,color_primaries,channels",
         "-of",
         "json",
         output,
@@ -1200,20 +1803,620 @@ test.skipIf(ffmpeg === null || ffprobeBin === null)(
         JSON.parse(probed.stdout.toString()) as {
           streams: Record<string, string | number>[];
         }
-      ).streams[0]!;
+      ).streams;
     };
-    expect(encode("av1")).toMatchObject({
+    const av1 = encode("av1");
+    expect(av1[0]).toMatchObject({
       codec_name: "av1",
       pix_fmt: "yuv420p10le",
       height: 64,
       color_transfer: "arib-std-b67",
       color_primaries: "bt2020",
     });
-    expect(encode("h264")).toMatchObject({
+    expect(av1[1]).toMatchObject({
+      codec_type: "audio",
+      codec_name: "aac",
+      channels: 2,
+    });
+    const h264 = encode("h264");
+    expect(h264[0]).toMatchObject({
       codec_name: "h264",
       pix_fmt: "yuv420p",
       height: 1080,
     });
+    expect(h264[1]).toMatchObject({
+      codec_type: "audio",
+      codec_name: "aac",
+      channels: 2,
+    });
+  },
+  120_000,
+);
+
+const FF = {
+  SERVICE: 1024,
+  PMT_PID: 0x1f0,
+  VIDEO_PID: 0x100,
+  AUDIO_PID: 0x110,
+  EXTRA_PID: 0x111,
+  BASE: 10 * 90_000,
+} as const;
+
+const ffProbe = (file: string): ProbedStream[] =>
+  probeStreams(ffprobeBin!, file);
+const ffTimes = (file: string, stream: string): number[] =>
+  packetTimes(ffprobeBin!, file, stream);
+
+function encodeOk(
+  source: string,
+  output: string,
+  audioType: number,
+  options: Parameters<typeof buildArgs>[5],
+  seek: number | null = null,
+): void {
+  const args = buildArgs(source, output, audioType, seek, "h264", options);
+  const preset = args.indexOf("-preset");
+  if (preset !== -1) args[preset + 1] = "ultrafast";
+  const done = Bun.spawnSync([ffmpeg!, "-v", "error", ...args]);
+  if (done.exitCode !== 0) console.error(done.stderr.toString());
+  expect(done.exitCode).toBe(0);
+}
+
+function avPackets(
+  count: number,
+  audio: (i: number) => Uint8Array,
+  extra?: (i: number) => Uint8Array,
+): InputPes[] {
+  const packets: InputPes[] = [];
+  for (let i = 0; i < count; i++) {
+    const videoAt = FF.BASE + i * FRAME_TICKS;
+    packets.push({
+      pid: FF.VIDEO_PID,
+      pts: videoAt,
+      data: mpeg2Frame(i),
+      streamId: 0xe0,
+      pcr: videoAt - 9_000,
+    });
+    packets.push({
+      pid: FF.AUDIO_PID,
+      pts: FF.BASE + i * 1920,
+      data: audio(i),
+    });
+    if (extra !== undefined)
+      packets.push({
+        pid: FF.EXTRA_PID,
+        pts: FF.BASE + i * 1920,
+        data: extra(i),
+      });
+  }
+  return packets;
+}
+
+/** ADTS のヘッダを除いた中身 (AAC のフレーム) */
+function adtsPayload(frame: Uint8Array): Uint8Array {
+  const header = parseAdtsHeader(frame);
+  if (header === null) throw new Error("ADTS を読めない");
+  return frame.subarray(header.headerLength, header.frameLength);
+}
+
+/** 試験用のデュアルモノの AAC フレーム (48 kHz、係数なし)。`corrupt` なら 2 つ目の SCE を壊す */
+function craftedDualFrame(corrupt = false): Uint8Array {
+  const bits = new Bits();
+  const sce = (tag: number, bad: boolean) => {
+    bits
+      .put(0, 3)
+      .put(tag, 4)
+      .put(100, 8)
+      .put(0, 1)
+      .put(0, 2)
+      .put(0, 1)
+      .put(bad ? 1 : 0, 6)
+      .put(0, 1);
+    if (bad) bits.put(12, 4).put(1, 5);
+    else bits.put(0, 3);
+  };
+  sce(0, false);
+  sce(1, corrupt);
+  bits.put(7, 3);
+  return makeAdtsFrame(bits.bytes(), {
+    profile: 1,
+    samplingFrequencyIndex: 3,
+    channelConfiguration: 0,
+  })!;
+}
+
+/**
+ * 本物の ffmpeg で、デュアルモノの AAC を 2 本のステレオに写した音声だけの TS を 2 つ目の入力にしてエンコードする。
+ * MPEG-2 の映像とデュアルモノの AAC の TS を組み、(H.264 は試験を速くするため `ultrafast`) で出力の
+ * 2 本の音声がステレオの AAC になり、同じ時刻で並ぶのを見る。入っていない所 (CI の単体) では飛ばす
+ */
+test.skipIf(ffmpeg === null || ffprobeBin === null)(
+  "本物の ffmpeg: デュアルモノの AAC を 2 本のステレオ AAC として写す",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "denpa-dual-mono-ffmpeg-"));
+    const frames = splitAdtsFrames(DUAL_ADTS);
+    const source = join(dir, "in.ts");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [
+          [0x02, FF.VIDEO_PID],
+          [0x0f, FF.AUDIO_PID],
+        ],
+        avPackets(frames.length, (i) => frames[i]!),
+        FF.VIDEO_PID,
+      ),
+    );
+    const splitPath = join(dir, "in.ts.dual-mono.audio");
+    const split = await splitDualMonoAudio(source, splitPath, 0);
+    expect(split).toEqual({
+      kind: "split",
+      path: splitPath,
+      frames: frames.length,
+      dropped: { frames: 0, seconds: 0 },
+    });
+    if (split.kind !== "split") throw new Error("split しない");
+    const output = join(dir, "out.mkv");
+    encodeOk(source, output, 2, {
+      audioTitles: ["主音声", "副音声"],
+      audioInputs: [split.path],
+      audioMap: [
+        { input: 1, stream: 0, title: 0, language: "jpn" },
+        { input: 1, stream: 1, title: 1, language: "und" },
+      ],
+      sourceStart: FF.BASE / 90_000,
+      progress: "/dev/null",
+    });
+    const streams = ffProbe(output);
+    expect(streams.map((s) => s.codec_type)).toEqual([
+      "video",
+      "audio",
+      "audio",
+    ]);
+    expect(streams.slice(1)).toMatchObject([
+      { codec_name: "aac", channels: 2, tags: { title: "主音声" } },
+      { codec_name: "aac", channels: 2, tags: { title: "副音声" } },
+    ]);
+    const decoded = Bun.spawnSync([
+      ffmpeg!,
+      "-v",
+      "error",
+      "-i",
+      output,
+      "-f",
+      "null",
+      "-",
+    ]);
+    if (decoded.exitCode !== 0) console.error(decoded.stderr.toString());
+    expect(decoded.exitCode).toBe(0);
+    const main = ffTimes(output, "a:0");
+    expect(ffTimes(output, "a:1")).toEqual(main);
+    expect(main).toHaveLength(frames.length);
+    expect(main[0]!).toBeLessThan(0.05);
+    expect(
+      Math.abs(main.at(-1)! - ((frames.length - 1) * 1920) / 90_000),
+    ).toBeLessThan(0.05);
+  },
+  120_000,
+);
+
+test.skipIf(ffmpeg === null || ffprobeBin === null)(
+  "本物の ffmpeg: 音声だけの TS の先頭が録画とずれていても、seek して映像と音声がずれない",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "denpa-dual-mono-stagger-"));
+    const sourceFrames = splitAdtsFrames(DUAL_ADTS);
+    const VIDEO_COUNT = 45;
+    const AUDIO_COUNT = 36;
+    const AUDIO_DELAY = 0.5;
+    const SEEK = 0.1;
+    const VIDEO_START = 0.1;
+    const SKIP = SEEK + VIDEO_START;
+    const packets: InputPes[] = [];
+    let vi = 0;
+    let ai = 0;
+    while (vi < VIDEO_COUNT || ai < AUDIO_COUNT) {
+      const vt = vi * FRAME_TICKS;
+      const at = ai * 1920 + Math.round(AUDIO_DELAY * 90_000);
+      if (vi < VIDEO_COUNT && (ai >= AUDIO_COUNT || vt <= at)) {
+        const videoAt = FF.BASE + vt;
+        packets.push({
+          pid: FF.VIDEO_PID,
+          pts: videoAt,
+          data: mpeg2Frame(vi),
+          streamId: 0xe0,
+          pcr: videoAt - 9_000,
+        });
+        vi++;
+      } else {
+        packets.push({
+          pid: FF.AUDIO_PID,
+          pts: FF.BASE + at,
+          data: sourceFrames[ai % sourceFrames.length]!,
+        });
+        ai++;
+      }
+    }
+    const source = join(dir, "in.ts");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [
+          [0x02, FF.VIDEO_PID],
+          [0x0f, FF.AUDIO_PID],
+        ],
+        packets,
+        FF.VIDEO_PID,
+      ),
+    );
+    const splitPath = join(dir, "in.ts.dual-mono.audio");
+    const split = await splitDualMonoAudio(source, splitPath, 0);
+    expect(split).toEqual({
+      kind: "split",
+      path: splitPath,
+      frames: AUDIO_COUNT,
+      dropped: { frames: 0, seconds: 0 },
+    });
+    if (split.kind !== "split") throw new Error("split しない");
+    const output = join(dir, "out.mkv");
+    encodeOk(
+      source,
+      output,
+      2,
+      {
+        audioTitles: ["主音声", "副音声"],
+        audioInputs: [split.path],
+        audioMap: [
+          { input: 1, stream: 0, title: 0, language: "jpn" },
+          { input: 1, stream: 1, title: 1, language: "und" },
+        ],
+        sourceStart: FF.BASE / 90_000,
+        videoStart: VIDEO_START,
+        progress: "/dev/null",
+      },
+      SEEK,
+    );
+    const video = ffTimes(output, "v:0");
+    const main = ffTimes(output, "a:0");
+    expect(ffTimes(output, "a:1")).toEqual(main);
+    expect(main).toHaveLength(AUDIO_COUNT);
+    expect(Math.abs(main[0]! - video[0]! - (AUDIO_DELAY - SKIP))).toBeLessThan(
+      0.03,
+    );
+    const decoded = Bun.spawnSync([
+      ffmpeg!,
+      "-v",
+      "error",
+      "-i",
+      output,
+      "-f",
+      "null",
+      "-",
+    ]);
+    if (decoded.exitCode !== 0) console.error(decoded.stderr.toString());
+    expect(decoded.exitCode).toBe(0);
+  },
+  120_000,
+);
+
+test.skipIf(ffmpeg === null || ffprobeBin === null)(
+  "本物の ffmpeg: 先頭を 0.3 秒捨てても映像と音声がずれず、写した AAC を変えずに写す",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "denpa-dual-mono-seek-"));
+    const sourceFrames = splitAdtsFrames(DUAL_ADTS);
+    const VIDEO_COUNT = 30;
+    const AUDIO_COUNT = 48;
+    const VIDEO_START = 0.3;
+    const packets: InputPes[] = [];
+    let vi = 0;
+    let ai = 0;
+    while (vi < VIDEO_COUNT || ai < AUDIO_COUNT) {
+      const vt = vi * FRAME_TICKS;
+      const at = ai * 1920;
+      if (vi < VIDEO_COUNT && (ai >= AUDIO_COUNT || vt <= at)) {
+        const videoAt = FF.BASE + vt;
+        packets.push({
+          pid: FF.VIDEO_PID,
+          pts: videoAt,
+          data: mpeg2Frame(vi),
+          streamId: 0xe0,
+          pcr: videoAt - 9_000,
+        });
+        vi++;
+      } else {
+        packets.push({
+          pid: FF.AUDIO_PID,
+          pts: FF.BASE + at,
+          data: sourceFrames[ai % sourceFrames.length]!,
+        });
+        packets.push({
+          pid: FF.EXTRA_PID,
+          pts: FF.BASE + at,
+          data: silentAac(),
+        });
+        ai++;
+      }
+    }
+    const source = join(dir, "in.ts");
+    writeFileSync(
+      source,
+      buildPesTs(
+        [
+          [0x02, FF.VIDEO_PID],
+          [0x0f, FF.AUDIO_PID],
+          [0x0f, FF.EXTRA_PID],
+        ],
+        packets,
+        FF.VIDEO_PID,
+      ),
+    );
+    const splitPath = join(dir, "in.ts.dual-mono.audio");
+    const split = await splitDualMonoAudio(source, splitPath, 0);
+    expect(split).toEqual({
+      kind: "split",
+      path: splitPath,
+      frames: AUDIO_COUNT,
+      dropped: { frames: 0, seconds: 0 },
+    });
+    if (split.kind !== "split") throw new Error("split しない");
+    const output = join(dir, "out.mkv");
+    encodeOk(source, output, 2, {
+      audioTitles: ["主音声", "副音声", "解説"],
+      audioInputs: [split.path],
+      audioMap: [
+        { input: 1, stream: 0, title: 0, language: "jpn" },
+        { input: 1, stream: 1, title: 1, language: "und" },
+        { input: 0, stream: 1, title: 2 },
+      ],
+      sourceStart: FF.BASE / 90_000,
+      videoStart: VIDEO_START,
+      progress: "/dev/null",
+    });
+
+    const streams = ffProbe(output);
+    // 写した 2 本のあとに、2 本目の音声 (ステレオ) がそのまま並ぶ
+    expect(streams.map((s) => s.codec_type)).toEqual([
+      "video",
+      "audio",
+      "audio",
+      "audio",
+    ]);
+    expect(streams.slice(1)).toMatchObject([
+      { codec_name: "aac", channels: 2, tags: { title: "主音声" } },
+      { codec_name: "aac", channels: 2, tags: { title: "副音声" } },
+      { codec_name: "aac", channels: 2, tags: { title: "解説" } },
+    ]);
+    const decoded = Bun.spawnSync([
+      ffmpeg!,
+      "-v",
+      "error",
+      "-i",
+      output,
+      "-f",
+      "null",
+      "-",
+    ]);
+    if (decoded.exitCode !== 0) console.error(decoded.stderr.toString());
+    expect(decoded.exitCode).toBe(0);
+
+    const video = ffTimes(output, "v:0");
+    const main = ffTimes(output, "a:0");
+    const sub = ffTimes(output, "a:1");
+    expect(main).toEqual(sub);
+    expect(ffTimes(output, "a:2").length).toBeGreaterThan(0);
+    expect(main.length).toBeGreaterThan(20);
+    // 音声と映像の先頭のずれは AAC の 1 フレーム (1024 サンプル) 以内
+    expect(Math.abs(main[0]! - video[0]!)).toBeLessThan(1920 / 90_000);
+    // どちらの流れも 1 フレームずつ進み、途中でずれが広がらない
+    for (let i = 1; i < main.length; i++)
+      expect(Math.abs(main[i]! - main[i - 1]! - 1920 / 90_000)).toBeLessThan(
+        0.002,
+      );
+    for (let i = 1; i < video.length; i++)
+      expect(
+        Math.abs(video[i]! - video[i - 1]! - FRAME_TICKS / 90_000),
+      ).toBeLessThan(0.002);
+
+    // 書き出した AAC は、先頭を捨てたあとの元のフレームを 1 つも変えずに並べたもの
+    const firstIndex = AUDIO_COUNT - main.length;
+    const expectedFirst = Math.floor((VIDEO_START * 90_000) / 1920);
+    expect(firstIndex).toBeGreaterThanOrEqual(expectedFirst - 1);
+    expect(firstIndex).toBeLessThanOrEqual(expectedFirst + 1);
+    const remuxed = (stream: string, name: string) => {
+      const path = join(dir, name);
+      const result = Bun.spawnSync([
+        ffmpeg!,
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        output,
+        "-map",
+        stream,
+        "-c",
+        "copy",
+        "-f",
+        "adts",
+        path,
+      ]);
+      if (result.exitCode !== 0) console.error(result.stderr.toString());
+      expect(result.exitCode).toBe(0);
+      return splitAdtsFrames(readFileSync(path));
+    };
+    const mainFrames = remuxed("a:0", "main.aac");
+    const subFrames = remuxed("a:1", "sub.aac");
+    expect(mainFrames).toHaveLength(main.length);
+    expect(subFrames).toHaveLength(sub.length);
+    for (let i = 0; i < mainFrames.length; i++) {
+      const sourceFrame = sourceFrames[(firstIndex + i) % sourceFrames.length]!;
+      const splitFrame = repackedStereoAdts(sourceFrame)!;
+      expect(adtsPayload(mainFrames[i]!)).toEqual(adtsPayload(splitFrame.main));
+      expect(adtsPayload(subFrames[i]!)).toEqual(adtsPayload(splitFrame.sub));
+    }
+  },
+  120_000,
+);
+
+test.skipIf(ffmpeg === null || ffprobeBin === null)(
+  "本物の ffmpeg: 壊れたフレームを無音に置き換えても PTS は 1 フレームずつ進み、映像の終わりも変わらない",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "denpa-dual-mono-drop-"));
+    const VIDEO_FRAMES = 30;
+    const AUDIO_FRAMES = 48;
+    const BAD = 20;
+    const good = craftedDualFrame();
+    const bad = craftedDualFrame(true);
+    const buildSource = (corrupt: boolean) => {
+      const packets: InputPes[] = [];
+      let vi = 0;
+      let ai = 0;
+      while (vi < VIDEO_FRAMES || ai < AUDIO_FRAMES) {
+        const vt = vi * FRAME_TICKS;
+        const at = ai * 1920;
+        if (vi < VIDEO_FRAMES && (ai >= AUDIO_FRAMES || vt <= at)) {
+          const videoAt = FF.BASE + vt;
+          packets.push({
+            pid: FF.VIDEO_PID,
+            pts: videoAt,
+            data: mpeg2Frame(vi),
+            streamId: 0xe0,
+            pcr: videoAt - 9_000,
+          });
+          vi++;
+        } else {
+          packets.push({
+            pid: FF.AUDIO_PID,
+            pts: FF.BASE + at,
+            data: corrupt && ai === BAD ? bad : good,
+          });
+          ai++;
+        }
+      }
+      const path = join(dir, corrupt ? "bad.ts" : "good.ts");
+      writeFileSync(
+        path,
+        buildPesTs(
+          [
+            [0x02, FF.VIDEO_PID],
+            [0x0f, FF.AUDIO_PID],
+          ],
+          packets,
+          FF.VIDEO_PID,
+        ),
+      );
+      return path;
+    };
+    const encode = async (corrupt: boolean) => {
+      const source = buildSource(corrupt);
+      const splitPath = join(
+        dir,
+        corrupt ? "bad.dual.audio" : "good.dual.audio",
+      );
+      const split = await splitDualMonoAudio(source, splitPath, 0);
+      expect(split.kind).toBe("split");
+      if (split.kind !== "split") throw new Error("split しない");
+      expect(split.frames).toBe(AUDIO_FRAMES);
+      expect(split.dropped.frames).toBe(corrupt ? 1 : 0);
+      const output = join(dir, corrupt ? "bad.mkv" : "good.mkv");
+      encodeOk(source, output, 2, {
+        audioTitles: ["主音声", "副音声"],
+        audioInputs: [splitPath],
+        audioMap: [
+          { input: 1, stream: 0, title: 0, language: "jpn" },
+          { input: 1, stream: 1, title: 1, language: "und" },
+        ],
+        sourceStart: FF.BASE / 90_000,
+        progress: "/dev/null",
+      });
+      const video = ffTimes(output, "v:0");
+      const main = ffTimes(output, "a:0");
+      const sub = ffTimes(output, "a:1");
+      expect(main).toHaveLength(AUDIO_FRAMES);
+      expect(sub).toEqual(main);
+      for (let i = 1; i < main.length; i++)
+        expect(Math.abs(main[i]! - main[i - 1]! - 1920 / 90_000)).toBeLessThan(
+          0.002,
+        );
+      return {
+        video: video.at(-1)!,
+        main: main.at(-1)!,
+        sub: sub.at(-1)!,
+        mainTimes: main,
+      };
+    };
+    const control = await encode(false);
+    const dropped = await encode(true);
+    expect(dropped.video).toBeCloseTo(control.video, 3);
+    expect(dropped.main).toBeCloseTo(control.main, 3);
+    expect(dropped.sub).toBeCloseTo(control.sub, 3);
+    expect(dropped.main).toBeCloseTo(dropped.sub, 3);
+    expect(dropped.mainTimes).toEqual(control.mainTimes);
+  },
+  120_000,
+);
+
+test.skipIf(ffmpeg === null || ffprobeBin === null)(
+  "本物の ffmpeg: デュアルモノの記録で普通のステレオや CPE も 2 本のステレオに写し、デコードできる",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "denpa-dual-stereo-ffmpeg-"));
+    const check = async (name: string, audio: Uint8Array[]) => {
+      const source = join(dir, `${name}.ts`);
+      const count = Math.max(audio.length, 10);
+      writeFileSync(
+        source,
+        buildPesTs(
+          [
+            [0x02, FF.VIDEO_PID],
+            [0x0f, FF.AUDIO_PID],
+          ],
+          avPackets(count, (i) => audio[i % audio.length]!),
+          FF.VIDEO_PID,
+        ),
+      );
+      const splitPath = join(dir, `${name}.dual-mono.audio`);
+      const split = await splitDualMonoAudio(source, splitPath, 0);
+      expect(split, name).toEqual({
+        kind: "split",
+        path: splitPath,
+        frames: count,
+        dropped: { frames: 0, seconds: 0 },
+      });
+      const output = join(dir, `${name}.mkv`);
+      encodeOk(source, output, 2, {
+        audioTitles: ["主音声", "副音声"],
+        audioInputs: [splitPath],
+        audioMap: [
+          { input: 1, stream: 0, title: 0, language: "jpn" },
+          { input: 1, stream: 1, title: 1, language: "und" },
+        ],
+        sourceStart: FF.BASE / 90_000,
+        progress: "/dev/null",
+      });
+      const streams = ffProbe(output);
+      expect(
+        streams.map((s) => s.codec_type),
+        name,
+      ).toEqual(["video", "audio", "audio"]);
+      expect(streams.slice(1), name).toMatchObject([
+        { codec_name: "aac", channels: 2, tags: { title: "主音声" } },
+        { codec_name: "aac", channels: 2, tags: { title: "副音声" } },
+      ]);
+      expect(ffTimes(output, "a:1"), name).toEqual(ffTimes(output, "a:0"));
+      const decoded = Bun.spawnSync([
+        ffmpeg!,
+        "-v",
+        "error",
+        "-i",
+        output,
+        "-f",
+        "null",
+        "-",
+      ]);
+      if (decoded.exitCode !== 0) console.error(decoded.stderr.toString());
+      expect(decoded.exitCode, name).toBe(0);
+    };
+    const silent = silentAac();
+    await check("stereo", [silent, silent, silent]);
+    await check("cpe", [msCpeAdts()]);
   },
   120_000,
 );
