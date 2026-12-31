@@ -402,7 +402,7 @@ const AUDIO_CHANNELS: Record<number, number> = { 1: 1, 3: 2, 9: 6 };
 
 /**
  * エンコードしたものに入れる音声の名前 (番組表と同じ言い方。入れないとプレイヤーに「Audio 1」としか出ない)。
- * 並びはエンコードしたものに合わせる。デュアルモノは左右に割った 2 本 (`encoder.ts` の `channelsplit`) のあとに 2 本目からの音声、
+ * 並びはエンコードしたものに合わせる。デュアルモノは 2 本のステレオ AAC に写した 2 本 (`encoder.ts`) のあとに 2 本目からの音声、
  * それ以外は放送の順。多すぎても ffmpeg は在りもしないトラックへの指定を黙って読み飛ばす
  */
 export function audioTitles(audios: Audio[], dualMono: boolean): string[] {

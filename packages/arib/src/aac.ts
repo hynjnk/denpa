@@ -1,7 +1,8 @@
 /**
- * **デュアルモノの AAC-LC を、音をデコードせずに組み替える。** `raw_data_block` や ADTS フレームを
- * 左右のモノラルに分け、独立した `CPE` や 2 つの `SCE` を 1 本のステレオ (`CPE`) にまとめる。
- * 複数の `raw_data_block`・CRC 付き・SBR の `FIL` に対応する。構文は ISO/IEC 14496-3、符号表は [aac-tables.ts](aac-tables.ts)。
+ * **デュアルモノの AAC-LC を、音をデコードせずにステレオ AAC 2 本または 1 本に写す。**
+ * 2 つの `SCE` はそれぞれ全帯域の M/S を使うステレオ `CPE` に複製する (mid に元の `SCE`、side は係数なし)。
+ * 独立した `CPE` は 1 本のステレオに組み直し、2 本のモノラル AAC に分ける関数も残す。複数の
+ * `raw_data_block`・CRC 付き・SBR の `FIL` に対応する。構文は ISO/IEC 14496-3、符号表は [aac-tables.ts](aac-tables.ts)。
  */
 import { concatBytes } from "./bytes.js";
 import { ADTS_RATES } from "./pes.js";
@@ -1119,6 +1120,90 @@ function hasSbrFil(elements: readonly ParsedElement[]): boolean {
   );
 }
 
+/** 共有 `ics_info` に合わせた、係数を 1 つも持たないチャンネルの `ICS` のビット列 */
+function syntheticZeroIcsSegments(info: IcsInfo): BitSegment[] {
+  const segments: BitSegment[] = [{ fixed: 0, bits: 8 }]; // global_gain
+  const lenBits = info.windowSequence === 2 ? 3 : 5;
+  const escape = (1 << lenBits) - 1;
+  if (info.maxSfb > 0) {
+    for (let group = 0; group < info.groupLengths.length; group++) {
+      segments.push({ fixed: 0, bits: 4 }); // codebook 0
+      let left = info.maxSfb;
+      while (left >= escape) {
+        segments.push({ fixed: escape, bits: lenBits });
+        left -= escape;
+      }
+      segments.push({ fixed: left, bits: lenBits });
+    }
+  }
+  segments.push({ fixed: 0, bits: 3 }); // pulse / tns / gain_control
+  return segments;
+}
+
+/** PNS・pulse・TNS はチャンネルごとに効くため、片側だけの M/S にはできない */
+function icsUsesPerChannelTools(ics: IcsStream): boolean {
+  return (
+    ics.pulsePresent ||
+    ics.tnsPresent ||
+    ics.sections.some((group) => group.some((codebook) => codebook === 13))
+  );
+}
+
+/** 1 つの `SCE` の `ICS` を、`common_window = 0` の `CPE` の両チャンネルにそのまま写す */
+function duplicateSceAsTwoChannelBlock(
+  source: Uint8Array,
+  sce: Extract<ParsedElement, { type: "SCE" }>,
+): Uint8Array {
+  const ics = sce.ics;
+  return monoRawBlock(source, [
+    { fixed: 1, bits: 3 }, // CPE
+    { fixed: sce.tag, bits: 4 },
+    { fixed: 0, bits: 1 }, // common_window = 0
+    { start: ics.start, end: ics.end },
+    { start: ics.start, end: ics.end },
+  ]);
+}
+
+/**
+ * 1 つの `SCE` を 1 つのステレオ `CPE` に写す。PNS・pulse・TNS を含まないときは
+ * 全帯の M/S を使い、左 (mid) にもとの `ICS`、右 (side) に係数の無いチャンネルを置く。
+ * それらの道具を含むときは、両チャンネルに同じ `ICS` を写す `common_window = 0` の `CPE` にする
+ */
+function duplicateSceAsStereoBlock(
+  source: Uint8Array,
+  sce: Extract<ParsedElement, { type: "SCE" }>,
+): Uint8Array {
+  const ics = sce.ics;
+  if (icsUsesPerChannelTools(ics))
+    return duplicateSceAsTwoChannelBlock(source, sce);
+  return monoRawBlock(source, [
+    { fixed: 1, bits: 3 }, // CPE
+    { fixed: sce.tag, bits: 4 },
+    { fixed: 1, bits: 1 }, // common_window = 1
+    { start: ics.infoStart, end: ics.infoEnd },
+    { fixed: 2, bits: 2 }, // ms_mask_present = 2 (全帯を M/S)
+    { start: ics.start, end: ics.globalGainEnd },
+    { start: ics.infoEnd, end: ics.end },
+    ...syntheticZeroIcsSegments(ics.info),
+  ]);
+}
+
+/** 1 つの `SCE` だけを持つブロックをステレオ `CPE` に写す。SBR の `FIL` や別のレイアウトは unsupported */
+function duplicateSingleSceBlock(
+  source: Uint8Array,
+  block: ParsedRawBlock,
+): Uint8Array {
+  const sces = block.elements.filter(
+    (element): element is Extract<ParsedElement, { type: "SCE" }> =>
+      element.type === "SCE",
+  );
+  const cpes = block.elements.filter((element) => element.type === "CPE");
+  if (hasSbrFil(block.elements)) throw new AacUnsupported("sbr");
+  if (sces.length !== 1 || cpes.length !== 0)
+    throw new AacUnsupported("layout");
+  return duplicateSceAsStereoBlock(source, sces[0]!);
+}
+
 /** 1 つの `raw_data_block` を写せるステレオ/モノラルに直した結果 */
 export type RawBlockRepackResult =
   | { kind: "stereo"; raw: Uint8Array; channelConfiguration: number }
@@ -1133,6 +1218,30 @@ export function repackRawDataBlockAsStereo(
   try {
     const block = parseCompleteRawBlock(rawDataBlock, samplingFrequencyIndex);
     return { kind: "stereo", ...repackParsedBlock(rawDataBlock, block) };
+  } catch (error) {
+    if (error instanceof AacUnsupported)
+      return { kind: "unsupported", reason: errorText(error, "unsupported") };
+    return { kind: "corrupt", reason: errorText(error, "corrupt") };
+  }
+}
+
+/**
+ * **1 つの `SCE` の `raw_data_block` を 1 つのステレオ `CPE` に写す。**
+ * PNS・pulse・TNS を含まないときは全帯の M/S を使い、もとの音声を 1 チャンネルぶんだけ持つ。
+ * それらを含むときは両チャンネルに同じ `ICS` を写す `common_window = 0` の `CPE` にする。
+ * `SCE` が 1 つだけで `CPE` が無いブロックだけに対応し、SBR の `FIL` があれば unsupported を返す
+ */
+export function duplicateSceRawBlockAsStereo(
+  rawDataBlock: Uint8Array,
+  samplingFrequencyIndex: number,
+): RawBlockRepackResult {
+  try {
+    const block = parseCompleteRawBlock(rawDataBlock, samplingFrequencyIndex);
+    return {
+      kind: "stereo",
+      raw: duplicateSingleSceBlock(rawDataBlock, block),
+      channelConfiguration: 2,
+    };
   } catch (error) {
     if (error instanceof AacUnsupported)
       return { kind: "unsupported", reason: errorText(error, "unsupported") };
@@ -1224,6 +1333,171 @@ export function splitAdtsBlocks(frame: Uint8Array): AdtsBlockSplitResult {
       frames.push(blockFrame(header, raw, 1));
     });
     return { kind: "split", frames, channelConfiguration };
+  } catch (error) {
+    if (error instanceof AacUnsupported)
+      return { kind: "unsupported", reason: errorText(error, "unsupported") };
+    return { kind: "corrupt", reason: errorText(error, "corrupt") };
+  }
+}
+
+/** 1 つの raw_data_block ごとの ADTS フレームを作った結果 */
+export type RepackedStereoAdtsFramesResult =
+  | { kind: "split"; main: Uint8Array[]; sub: Uint8Array[] }
+  | { kind: "stereo"; frames: Uint8Array[]; channelConfiguration: 2 }
+  | { kind: "unsupported"; reason: string }
+  | { kind: "corrupt"; reason: string };
+
+/** 1 つの ADTS フレームから、2 本のトラックに使えるステレオのフレームを作った結果 */
+export type RepackedStereoAdtsResult =
+  | { kind: "split"; main: Uint8Array; sub: Uint8Array }
+  | { kind: "stereo"; frame: Uint8Array; channelConfiguration: 2 }
+  | { kind: "unsupported"; reason: string }
+  | { kind: "corrupt"; reason: string };
+
+/** 1 つの raw_data_block ごとのステレオフレームを、1 つの複数ブロックのフレームにまとめる */
+function combineStereoFrames(frames: readonly Uint8Array[]): Uint8Array {
+  if (frames.length === 1) return frames[0]!;
+  const first = parseAdtsHeader(frames[0]!);
+  if (first === null) throw new AacError("header");
+  const payloads: Uint8Array[] = [];
+  for (const frame of frames) {
+    const header = parseAdtsHeader(frame);
+    if (header === null) throw new AacError("header");
+    payloads.push(frame.subarray(header.headerLength));
+  }
+  const out = makeAdtsFrame(concatBytes(payloads), {
+    id: first.id,
+    profile: first.profile,
+    samplingFrequencyIndex: first.samplingFrequencyIndex,
+    channelConfiguration: 2,
+    rawDataBlocks: frames.length,
+  });
+  if (out === null) throw new AacUnsupported("frame too long");
+  return out;
+}
+
+/**
+ * **1 つの ADTS フレームから、2 本のトラックに使えるステレオ (`channel_configuration = 2`)
+ * の ADTS フレームを、デコードせずに `raw_data_block` ごとに 1 つずつ作る。**
+ * `channel_configuration = 0` の 2 `SCE` は左右それぞれを 2 チャンネルに写して `split` の
+ * 2 本にし、`CPE` や `SCE` 1 つのモノラルは `stereo` にする。もとのステレオは中身をそのまま写し、
+ * CRC 付きや複数ブロックのフレームは CRC を外して 1 ブロックずつに分ける
+ */
+export function repackStereoAdtsFrames(
+  frame: Uint8Array,
+): RepackedStereoAdtsFramesResult {
+  try {
+    const { header, tables } = parseDualFrame(frame);
+    if (header.channelConfiguration === 2) {
+      const split = splitAdtsBlocks(frame);
+      if (split.kind === "split")
+        return {
+          kind: "stereo",
+          frames: split.frames,
+          channelConfiguration: 2,
+        };
+      if (split.kind === "unsupported") throw new AacUnsupported(split.reason);
+      throw new AacError(split.reason);
+    }
+    if (header.channelConfiguration === 1) {
+      const frames: Uint8Array[] = [];
+      walkFrameBlocks(frame, header, tables, (block) => {
+        frames.push(
+          stereoAdtsFrame(header, duplicateSingleSceBlock(frame, block), 1),
+        );
+      });
+      return { kind: "stereo", frames, channelConfiguration: 2 };
+    }
+    if (header.channelConfiguration !== 0)
+      throw new AacUnsupported("channel configuration");
+    const mainBlocks: Uint8Array[] = [];
+    const subBlocks: Uint8Array[] = [];
+    const singleBlocks: Uint8Array[] = [];
+    let hasDual = false;
+    let hasCpe = false;
+    let hasSingle = false;
+    walkFrameBlocks(frame, header, tables, (block) => {
+      const sces = block.elements.filter(
+        (element): element is Extract<ParsedElement, { type: "SCE" }> =>
+          element.type === "SCE",
+      );
+      const cpes = block.elements.filter((element) => element.type === "CPE");
+      if (sces.length === 2 && cpes.length === 0) {
+        if (hasSbrFil(block.elements)) throw new AacUnsupported("sbr");
+        hasDual = true;
+        mainBlocks.push(duplicateSceAsStereoBlock(frame, sces[0]!));
+        subBlocks.push(duplicateSceAsStereoBlock(frame, sces[1]!));
+      } else if (sces.length === 0 && cpes.length === 1) {
+        hasCpe = true;
+      } else if (sces.length === 1 && cpes.length === 0) {
+        if (hasSbrFil(block.elements)) throw new AacUnsupported("sbr");
+        hasSingle = true;
+        singleBlocks.push(duplicateSceAsStereoBlock(frame, sces[0]!));
+      } else {
+        throw new AacUnsupported("layout");
+      }
+    });
+    if ([hasDual, hasCpe, hasSingle].filter(Boolean).length > 1)
+      throw new AacUnsupported("mixed layout");
+    if (hasDual) {
+      return {
+        kind: "split",
+        main: mainBlocks.map((raw) => stereoAdtsFrame(header, raw, 1)),
+        sub: subBlocks.map((raw) => stereoAdtsFrame(header, raw, 1)),
+      };
+    }
+    if (hasSingle) {
+      return {
+        kind: "stereo",
+        frames: singleBlocks.map((raw) => stereoAdtsFrame(header, raw, 1)),
+        channelConfiguration: 2,
+      };
+    }
+    if (!hasCpe) throw new AacUnsupported("layout");
+    const repacked = repackDualMonoAdtsAsStereo(frame);
+    if (repacked.kind === "stereo") {
+      const split = splitAdtsBlocks(repacked.frame);
+      if (split.kind === "split")
+        return {
+          kind: "stereo",
+          frames: split.frames,
+          channelConfiguration: 2,
+        };
+      if (split.kind === "unsupported") throw new AacUnsupported(split.reason);
+      throw new AacError(split.reason);
+    }
+    if (repacked.kind === "unsupported")
+      throw new AacUnsupported(repacked.reason);
+    throw new AacError(repacked.reason);
+  } catch (error) {
+    if (error instanceof AacUnsupported)
+      return { kind: "unsupported", reason: errorText(error, "unsupported") };
+    return { kind: "corrupt", reason: errorText(error, "corrupt") };
+  }
+}
+
+/**
+ * **1 つの ADTS フレームから、2 本のトラックに使えるステレオのフレームを 1 つずつ作る。**
+ * `repackStereoAdtsFrames` の結果が複数フレームのときは、1 つの複数ブロックの
+ * CRC 無しフレームにまとめて返す。1 ブロックずつのフレームが必要なときは
+ * `repackStereoAdtsFrames` を呼ぶ
+ */
+export function repackStereoAdts(frame: Uint8Array): RepackedStereoAdtsResult {
+  try {
+    const result = repackStereoAdtsFrames(frame);
+    if (result.kind === "split")
+      return {
+        kind: "split",
+        main: combineStereoFrames(result.main),
+        sub: combineStereoFrames(result.sub),
+      };
+    if (result.kind === "stereo")
+      return {
+        kind: "stereo",
+        frame: combineStereoFrames(result.frames),
+        channelConfiguration: 2,
+      };
+    return result;
   } catch (error) {
     if (error instanceof AacUnsupported)
       return { kind: "unsupported", reason: errorText(error, "unsupported") };

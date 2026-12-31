@@ -11,16 +11,14 @@
  *   放送の画質の長い番組ではメモリが足りなくなりうる。音声も ES が現れた所から始まり、手前は無音で埋まらない
  *
  * そこで、録画全体の PMT と音声の PES を読み (`scanAudioEs`)、先頭の探りで中身の無かった ES を見つける (`lateAudio`)。
- * 見つけた ES は、現れる手前から別の ffmpeg で音声だけを Opus にし (`lateAudioArgs`)、
- * チャプターを書き足すときに `-c copy` で足す (`cm.chapterArgs` の `extra`)。時刻は元の TS の PTS のまま読み
- * (`-copyts`)、本編と同じ物差しへずらして書く (`lateOffset`)。
+ * 見つけた ES は、元の ADTS フレームをデコードも再エンコードもせずに音声だけの TS に写し (`late-audio-copy.copyLateAudio`)、
+ * チャプターを書き足すときに `-c copy` で足す (`cm.chapterArgs` の `extra`)。時刻は本編と同じ物差しへずらして書く (`lateOffset`)。
+ * デュアルモノの ES は 2 本のステレオ AAC に分けて足せる (`dualMono`・`dualTitles`)。
  *
  * 同じ読み取りで、**中身の無い ES** (PMT で宣言されているだけで、PES が来ないか少ししか来ない音声。#3618) も見つける (`AudioScan.empty`)。
  * エンコードする ffmpeg には、先頭の探りと同じ範囲だけを読んで決める (`usableAudio`。エンコードの始まりを録画全体を読むまで待たせない)。
  * 足す音声は録画全体で決める (`lateAudio`)。先頭で中身が足りずに外した音声も、あとで中身が来ていれば足す音声として残る
  */
-
-import { existsSync } from "node:fs";
 
 import { CLOCK, readStamp, WRAP } from "@danything/arib/pes";
 import {
@@ -36,15 +34,16 @@ import {
   TABLE_PMT,
 } from "@danything/arib/psi";
 
-import { type Audio, audioChannels, audioTracks, onPmt } from "#lib/arib.js";
+import {
+  type Audio,
+  audioChannels,
+  audioTracks,
+  DUAL_MONO,
+  onPmt,
+} from "#lib/arib.js";
 
 import type { LiveAudio } from "./cm";
-import { config } from "./config";
-import { removeIfExists } from "./fsx";
-import { openRecording, recordingInput } from "./recording-io";
-import { stallReason, stallWatch } from "./stall";
-import { run } from "./stream";
-import { TS_PROBE } from "./ts-probe";
+import { openRecording } from "./recording-io";
 
 /** 録画に入っている音声の ES 1 本 */
 export interface AudioEs {
@@ -184,7 +183,7 @@ export async function scanAudioEs(
   const scanner = new AudioEsScanner();
   const file = await openRecording(path);
   try {
-    const buffer = Buffer.alloc(CHUNK);
+    const buffer = new Uint8Array(CHUNK);
     let position = 0;
     for (;;) {
       if (signal?.aborted === true) return { found: [], empty: [] };
@@ -294,85 +293,15 @@ export function lateOffset(
  */
 export const PIPE_SHIFT = 3600;
 
-/**
- * **途中から現れる ES を、音声だけ Opus にする 2 つの ffmpeg の引数。** `decode` の標準出力を `encode` の標準入力に渡す。
- *
- * - 2 つに分けるのは、音声の構成が途中で変わる録画 (2ch の番組のあとに 5.1ch) のため。ffmpeg は変わった所でフィルタを作り直し、
- *   `first_pts=0` の無音をもう 1 度先頭から入れる。1 つ目で形式をそろえてから、2 つ目で無音を埋める
- * - 現れる手前の PAT から読む (`-skip_initial_bytes`)。先頭から開くと、途中で PMT に足された ES を ffmpeg が見つけられない
- * - ES は PID で名指しする (`0:i:<PID>`)。途中から開くと、音声の何本目かが録画の先頭と食い違う
- * - 時刻は PTS のまま読み (`-copyts`)、本編の物差しへずらす (`offset`。`lateOffset`)。ずらすのは入力の時刻 (`-itsoffset`) で、
- *   パイプを通す間は `PIPE_SHIFT` を足しておく。フィルタ (`asetpts`) は使わない。イメージの ffmpeg は使う部品だけで組んであり、`asetpts` は入っていない (Dockerfile の `--enable-filter`)
- * - **本編の 0 秒から ES が現れるまでは無音で埋める** (`aresample` の `first_pts=0`)。途中で途切れた所も埋める (`async`)。
- *   埋めないと、その音声へ切り替えたときに、現れるまでの間は音声が無く再生が進まない
- * - ビットレートは本編の音声と同じ (`encoder.buildArgs`)。チャンネル数は番組表の構成にそろえる
- * - 進み具合は標準エラーへ出させる (`-progress pipe:2`)。出力が増えなくなったら止めるため (`encodeLateAudio`)
- */
-export function lateAudioArgs(
-  input: string,
-  es: AudioEs,
-  output: string,
-  offset: number,
-  channels?: number,
-): { decode: string[]; encode: string[] } {
-  const decode = [
-    config.ffmpeg,
-    "-v",
-    "error",
-    "-copyts",
-    "-itsoffset",
-    (offset + PIPE_SHIFT).toFixed(6),
-    "-skip_initial_bytes",
-    String(es.resume),
-    ...TS_PROBE,
-    ...recordingInput(input),
-    "-map",
-    `0:i:${es.pid}`,
-    // Opus が受けるサンプリング周波数にそろえる。チャンネル数が分からなければ、ffmpeg が最初のコマの構成にそろえる
-    "-ar",
-    "48000",
-    ...(channels === undefined ? [] : ["-ac", String(channels)]),
-    "-c:a",
-    "pcm_s16le",
-    "-f",
-    "matroska",
-    "pipe:1",
-  ];
-  const encode = [
-    config.ffmpeg,
-    "-y",
-    "-v",
-    "error",
-    "-nostats",
-    "-progress",
-    "pipe:2",
-    "-copyts",
-    "-itsoffset",
-    String(-PIPE_SHIFT),
-    "-f",
-    "matroska",
-    "-i",
-    "pipe:0",
-    "-map",
-    "0:a:0",
-    "-af",
-    "aresample=async=1:first_pts=0",
-    "-c:a",
-    "libopus",
-    "-b:a",
-    "256k",
-    "-f",
-    "matroska",
-    output,
-  ];
-  return { decode, encode };
-}
-
 /** 足す音声 1 本 (`findLateAudio` が見つけたもの) */
 export interface LateAudio {
   es: AudioEs;
-  /** トラックの名前 (番組表と同じ言い方。`arib.audioTracks`)。分からなければ空 */
+  /** 1 本のトラックとして足すときの名前 (番組表と同じ言い方。`arib.audioTracks`)。分からなければ空 */
   title: string;
+  /** デュアルモノを 2 本のステレオ AAC に分けるときの [主音声, 副音声] の名前 */
+  dualTitles: [string, string];
+  /** 番組表がデュアルモノ (`component_type = 2`) と言っているか */
+  dualMono: boolean;
   /** チャンネル数 (番組表の構成。`arib.audioChannels`) */
   channels: number | undefined;
 }
@@ -401,63 +330,27 @@ export function findLateAudio(
   const found = lateAudio(scan.found, pids, options);
   return found.map((es) => {
     const audio = onPmt(options.audios, es.tags)[es.index];
-    const title =
-      audioTracks(options.audios, es.tags).find(
-        (track) => track.stream === es.index && track.side === "both",
-      )?.label ?? "";
+    const tracks = audioTracks(options.audios, es.tags);
+    const side = (which: "main" | "sub" | "both") =>
+      tracks.find((track) => track.stream === es.index && track.side === which)
+        ?.label;
+    const dualMono = audio?.componentType === DUAL_MONO;
+    const many =
+      new Set(tracks.map((track) => track.stream)).size > 1
+        ? `音声 ${es.index + 1} `
+        : "";
+    const dualTitles: [string, string] = [
+      side("main") ?? `${many}主音声`,
+      side("sub") ?? `${many}副音声`,
+    ];
+    const title = dualMono ? dualTitles[0] : (side("both") ?? "");
     return {
       es,
       title,
+      dualTitles,
+      dualMono,
       channels:
         audio === undefined ? undefined : audioChannels(audio.componentType),
     };
   });
-}
-
-/**
- * 見つけた音声を 1 本、本編の物差し (`offset`) で Opus にして `output` に書く。書けたら true。
- * 書けなかったものは足さないだけで、本編のエンコードは止めない。
- * 出力が増えなくなったら SIGKILL で止める (`stall.stallWatch`。進み具合は標準エラーへ出させる)
- */
-export async function encodeLateAudio(
-  input: string,
-  late: LateAudio,
-  offset: number,
-  output: string,
-  signal: AbortSignal,
-  stall: { ms?: number; every?: number } = {},
-): Promise<boolean> {
-  const stop = new AbortController();
-  const watch = stallWatch(() => stop.abort(), stall);
-  /** 落ちた理由を読むための、進み具合でない行の末尾 */
-  const tail: string[] = [];
-  const { decode, encode } = lateAudioArgs(
-    input,
-    late.es,
-    output,
-    offset,
-    late.channels,
-  );
-  const result = await run(encode, {
-    input: decode,
-    signal,
-    killSignal: stop.signal,
-    lowPriority: true,
-    onStderrLine: (line) => {
-      if (/^\w+=/.test(line)) {
-        watch.line(line);
-        return;
-      }
-      if (line === "") return;
-      tail.push(line);
-      if (tail.length > 8) tail.shift();
-    },
-  }).finally(() => watch.stop());
-  if (result.code === 0 && !watch.stalled && existsSync(output)) return true;
-  removeIfExists(output);
-  if (!signal.aborted)
-    console.error(
-      `[encode] 途中から現れる音声 (PID ${late.es.pid}) をエンコードできませんでした。足さずに置きます: ${watch.stalled ? stallReason(stall.ms) : tail.join("\n").slice(-500)}`,
-    );
-  return false;
 }
