@@ -10,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import {
   CAPTION_TEXT_VERSION,
@@ -30,7 +30,7 @@ import {
   sql,
 } from "drizzle-orm";
 
-import { audioChannels, audioTitles, DUAL_MONO } from "#lib/arib.js";
+import { audioTitles, DUAL_MONO } from "#lib/arib.js";
 
 import {
   CODEC_LABEL,
@@ -60,9 +60,10 @@ import {
   decideFromMaterial,
   type ExtraAudio,
   invertRanges,
+  type EncodeAudio,
   openCm,
+  probeEncodeAudio,
   probeLeadIn,
-  probeLiveAudio,
   probeVideo,
   shiftDetection,
   shiftRanges,
@@ -80,6 +81,9 @@ import {
   onFreed,
   recordsOn,
 } from "./device-use";
+import { copyAacAudio } from "./aac-copy";
+import { splitDualMonoAudio } from "./dual-mono-audio";
+import { extractLatmAudio, splitDualMonoLatm } from "./latm-audio";
 import { queuePressure, recordLimitNow, recordSteps } from "./encode-choice";
 import {
   measuringRss,
@@ -129,10 +133,10 @@ import {
   lacksExtradata,
 } from "./hwenc";
 import {
-  encodeLateAudio,
   findLateAudio,
   type LateAudio,
   lateOffset,
+  prepareLateAudio,
   scanAudioEs,
   usableAudio,
 } from "./late-audio";
@@ -439,6 +443,18 @@ const aborts = new Map<number, AbortController>();
 /** ユーザーが止めたジョブ。失敗と区別して再試行しないため */
 const canceled = new Set<number>();
 
+/** 出す音声 1 本の写し方 */
+export interface AudioMapEntry {
+  /** 入力の番号 (0 = 録画、1.. = `audioInputs` の順) */
+  input: number;
+  /** その入力にある音声の何本目か */
+  stream: number;
+  /** `audioTitles` の何番目の名前を付けるか。無ければ名前を付けない */
+  title?: number;
+  /** 言語のメタデータ (`jpn` / `und` など) */
+  language?: string;
+}
+
 interface EncodeOptions {
   /**
    * CM 検出の材料を取る出力 (`cm-scan.scanReader` の `outputs`)。エンコードする出力のあとに足して、**同じデコードから**
@@ -452,11 +468,6 @@ interface EncodeOptions {
   probeLead?: number;
   /** 進み具合を書き出す先 (`stream.sideOutput` の `url`)。無ければ `pipe:3` */
   progress?: string;
-  /**
-   * 音声の何本目 (`0:a:<n>`) を何チャンネルで出すか。**番組表の構成で決める** (`arib.audioChannels`)。
-   * ffmpeg は先頭の音声でエンコーダを開くので、前の番組がモノラルだと本編のステレオも 1 チャンネルになる (#2189)
-   */
-  audioChannels?: (number | undefined)[];
   /** 60 コマ/秒で出す。滑らかになる代わりに時間もサイズも約 2 倍 (measureSmoothMotion で決める) */
   smoothMotion?: boolean;
   /**
@@ -480,10 +491,21 @@ interface EncodeOptions {
   /** 音声トラックの名前。**番組表と同じ言い方** (`arib.audioTitles`) */
   audioTitles?: string[];
   /**
-   * 使う音声 (音声の何本目か。`cm.probeLiveAudio` から `late-audio.usableAudio` で選んだもの)。**中身の無い音声を外すため。**
-   * 無ければ全部使い、空なら音声なしでエンコードする (中身のある音声が 1 本も無い)。デュアルモノでは 1 本目を左右に割り、残りはそのまま使う
+   * 使う音声 (音声の何本目か。`cm.probeEncodeAudio` から `late-audio.usableAudio` で選んだもの)。**中身の無い音声を外すため。**
+   * 無ければ全部使い、空なら音声なしでエンコードする (中身のある音声が 1 本も無い)。デュアルモノでは 1 本目を 2 本のモノラル AAC に写し、残りはそのまま使う
    */
   audioStreams?: number[];
+  /** 音声だけの TS の入力。元の入力 (0) のあとに 1, 2, ... として開く */
+  audioInputs?: string[];
+  /**
+   * **元の入力が持つ先頭時刻 (秒)。** `cm.probeVideo` の `formatStart`。音声だけの TS 入力は、この値と
+   * 先頭から捨てる長さを足した絶対時刻で seek する (`sidecarInputArgs`)。入力ごとに `-ss` を相対で渡すと、
+   * 音声だけの TS が先頭にある途中のフレームを読み飛ばしたぶんだけ音声と映像がずれる。
+   * 分からなければ (undefined・NaN) 同じ長さを入力先頭からの相対で渡す
+   */
+  sourceStart?: number;
+  /** 出す音声の並び。`input` は入力の番号、`stream` はその入力にある音声の何本目か。省略時は `audioStreams` から作る */
+  audioMap?: AudioMapEntry[];
   /** 入れ物 (mkv) の title に埋め込む番組名 (`title.displayTitle`) */
   mediaTitle?: string;
   /**
@@ -589,6 +611,14 @@ export function buildArgs(
   const args = ["-y"];
   // GPU のデバイス。入力より前に開いておくと、エンコーダ (とフィルタ) がこれを使う
   args.push(...video.device);
+  const skip = inputSkip(seek, options.videoStart);
+  const lead = options.probeLead ?? 0;
+  const streams = options.audioStreams ?? [];
+  // 中身のある音声が 1 本も無い (`audioStreams` が空)。音声を map しない。中身の無い音声を map すると ffmpeg が書き出さずに溜め続ける (#3618)
+  const silent =
+    options.audioStreams?.length === 0 || options.audioMap?.length === 0;
+  if (!silent && audioType === DUAL_MONO && options.audioMap === undefined)
+    throw new Error("デュアルモノの音声を 2 本にできません");
 
   /*
    * **先頭を捨てる。** 2 つの理由が足し算になる。
@@ -605,10 +635,18 @@ export function buildArgs(
    *
    * 字幕は同じ入力から写すので、映像と同じだけ詰まる。
    */
-  args.push(
-    ...inputArgs(inputSkip(seek, options.videoStart), options.probeLead ?? 0),
-  );
+  args.push(...inputArgs(skip, lead));
   args.push(...recordingInput(input));
+  if (!silent) {
+    for (const path of options.audioInputs ?? []) {
+      // 音声だけの TS は、元の入力先頭と捨てる長さを足した共通の絶対時刻まで seek する
+      args.push(
+        ...sidecarInputArgs(skip, lead, options.sourceStart),
+        "-i",
+        path,
+      );
+    }
+  }
   /*
    * チャプター (CM の位置) はここでは入れない。境目はエンコードし終えてから決まるので、どのコーデックも
    * エンコードしたあとに `-c copy` で書き足す (`cm.chapterArgs`)
@@ -626,80 +664,38 @@ export function buildArgs(
   args.push("-map", "0:v?", "-c:v", ...video.encoder);
 
   /*
-   * 出す音声の並び。`titles` は `audioTitles` の何番目の名前を付けるか (無ければ並びのまま)。
-   * チャンネル数は番組表の構成にそろえる (`audioChannels`)。出す何本目 (out) と、入力の何本目は `audioStreams` で対応する
+   * 出す音声の並び。`audioMap` があればそのまま写し、無ければ `audioStreams` の並びを写す。
+   * 音声はすべて写す (エンコーダに渡さない)
    */
-  const streams = options.audioStreams ?? [];
-  // 中身のある音声が 1 本も無い (`audioStreams` が空)。音声を map しない。中身の無い音声を map すると ffmpeg が書き出さずに溜め続ける (#3618)
-  const silent = options.audioStreams?.length === 0;
-  const channels = options.audioChannels ?? [];
-  let titles: number[] = [];
-  if (!silent && audioType === DUAL_MONO) {
-    /*
-     * 1 本目 (左に主音声・右に副音声) を左右 2 本に割る。**ほかの音声はそのまま足す** (2 本目の ES が
-     * あるデュアルモノの番組。名前は `audioTitles` の 3 つ目から)。中身のある音声が分からなければ 1 本目だけを割る。
-     * 副音声は二か国語放送 (外国語) と解説放送 (日本語の音声ガイド) があり判別できないため、言語は und にする。
-     * channelsplit の出力は FL/FR という位置情報付きの 1ch レイアウトのままだと libopus が受け付けないため、aformat で mono に付け替える
-     */
-    const [split = 0, ...others] = streams;
-    args.push(
-      "-filter_complex",
-      `[0:a:${split}]channelsplit[FL][FR];[FL]aformat=channel_layouts=mono[FLm];[FR]aformat=channel_layouts=mono[FRm]`,
-      "-map",
-      "[FLm]",
-      "-map",
-      "[FRm]",
-      "-metadata:s:a:0",
-      "language=jpn",
-      "-metadata:s:a:1",
-      "language=und",
-    );
-    others.forEach((index, i) => {
-      args.push("-map", `0:a:${index}`);
-      const count = channels[index];
-      if (count !== undefined) args.push(`-ac:a:${2 + i}`, String(count));
+  const names = options.audioTitles ?? [];
+  if (!silent && options.audioMap !== undefined) {
+    options.audioMap.forEach((entry, out) => {
+      args.push("-map", `${entry.input}:a:${entry.stream}`);
+      if (entry.language !== undefined)
+        args.push(`-metadata:s:a:${out}`, `language=${entry.language}`);
     });
-    // 割った 2 本の名前は番組表の 1 本目 (デュアルモノの音声) のもの。番組表の構成 (`audio_type`) は 1 本目の音声なので、
-    // 割るのも 1 本目と見ている。2 本目からの音声 k の名前は `audioTitles` の k + 1 番目
-    titles = [0, 1, ...others.map((index) => index + 1)];
+    options.audioMap.forEach((entry, out) => {
+      const title = entry.title === undefined ? undefined : names[entry.title];
+      if (title === undefined || title === "") return;
+      args.push(`-metadata:s:a:${out}`, `title=${title}`);
+    });
   } else if (!silent) {
     // 音声ストリームを全て使う (多言語放送などで複数トラックある場合に備える)。
     // ただし冒頭に中身の無いもの (次の番組の副音声・途中から現れる副音声) は外す (`audioStreams`)
     if (streams.length === 0) args.push("-map", "0:a");
     for (const index of streams) args.push("-map", `0:a:${index}`);
-    const inputs = streams.length === 0 ? channels.map((_, i) => i) : streams;
-    inputs.forEach((index, out) => {
-      const count = channels[index];
-      if (count !== undefined) args.push(`-ac:a:${out}`, String(count));
+    const named = streams.length === 0 ? names.map((_, i) => i) : streams;
+    named.forEach((from, out) => {
+      const title = names[from];
+      if (title === undefined || title === "") return;
+      args.push(`-metadata:s:a:${out}`, `title=${title}`);
     });
-    if (streams.length > 0) titles = streams;
   }
-  // 元の放送 (AAC 256 kbps) と同じビットレート
-  if (!silent) args.push("-c:a", "libopus", "-b:a", "256k");
+  // 音声はデコードも再エンコードもしない (AAC でも MP2・AC3 などでも、そのまま写す)
+  if (!silent) args.push("-c:a", "copy");
 
   // 字幕は**映像・音声のあと**に map する (= 最後のトラック)。映像が先頭でないと弱いデマルチプレクサがある
   args.push(...captionArgs());
-
-  /*
-   * **音声にも名前を付ける** (`arib.audioTitles`)。番組表と同じ言い方にするので、
-   * 「主音声」「解説」がそのままプレイヤーの切り替えに出る。
-   *
-   * **多すぎても困らない。** 番組表の本数と実際に入っている本数は
-   * 食い違いうるが、ffmpeg は無いトラックへの指定をエラーにせず読み飛ばす
-   * (実機で確認)。言語はデュアルモノのところで別に付けてある。
-   * 外した音声があるときは、出す何本目と名前の何番目を `titles` で対応させる
-   */
-  const names = options.audioTitles ?? [];
-  const named = silent
-    ? []
-    : titles.length === 0
-      ? names.map((_, i) => i)
-      : titles;
-  named.forEach((from, out) => {
-    const title = names[from];
-    if (title === undefined || title === "") return;
-    args.push(`-metadata:s:a:${out}`, `title=${title}`);
-  });
 
   // トラックの default フラグを明示する (未設定だとプレイヤーが自動選択せず音声が出ないことがある。
   // 字幕は captionArgs で立てる)
@@ -1494,6 +1490,23 @@ function inputArgs(skip: number, lead: number): string[] {
 }
 
 /**
+ * **音声だけの TS 入力の前に置く引数。** 元の入力先頭と捨てる長さを足した絶対時刻まで seek する。
+ * `-seek_timestamp 1` を付けると `-ss` は入力先頭からの相対ではなく絶対の PTS (秒) になる。
+ * 音声だけの TS は、先頭にある途中のフレームを読み飛ばすなどで元の入力先頭とずれることがあるので、
+ * 相対で同じ長さを捨てると、そのぶん音声と映像がずれる
+ */
+function sidecarInputArgs(
+  skip: number,
+  lead: number,
+  sourceStart: number | undefined,
+): string[] {
+  if (sourceStart === undefined || !Number.isFinite(sourceStart))
+    return inputArgs(skip, lead);
+  const at = Math.round((sourceStart + skip) * 1_000_000) / 1_000_000;
+  return ["-seek_timestamp", "1", "-ss", String(at), ...tsProbe(lead)];
+}
+
+/**
  * エンコードしながら読んだ材料から CM を決める。**入れ物の先頭からの秒で返す** (エンコードしたものの時刻に
  * `skip` を足す)。エンコードするたびに捨てる先頭の長さが変わっても、ここを物差しにして引き直す (`own`)。
  * 読めなかった・決められなかったときは CM 無しで、理由を覚え書きに残す (エンコードしたものは捨てない)。
@@ -1543,13 +1556,26 @@ function paidRecording(recording: Recording): boolean {
  * 動画と見なして消さない (`files.ts` の VIDEO)。元の TS と同じ大きさのものが丸ごと残る。
  *
  * 動かし直せば作り直すものなので、ジョブを実行・再実行する直前と、failed にするときに
- * 消しておく。自分の入力に紐づくものだけ触るので、ほかの動いているエンコードには当たらない。
+ * 消しておく。デュアルモノの音声を 2 本のモノラル AAC に写した TS (`.dual-mono.audio`)、AAC LATM を写した TS (`.latm.audio`)、普通の AAC を写した TS (`.aac.audio`) も同じ。
+ * 自分の入力に紐づくものだけ触るので、ほかの動いているエンコードには当たらない。
  * エンコードしたものの隣に作る作業ファイル (`.encoding` と、チャプターを書き足すときの `.post`・`.chapters.txt`) は動画の拡張子ではなく、名前にジョブの番号を持つので、
  * 取り残されても、ジョブが走っていなければ片付けで消える (同じ名前の動画があっても。`files.ownerOf`)
  */
 function clearScratch(input: string): void {
   removeIfExists(decodedPath(input));
   removeIfExists(remuxedPath(input));
+  removeIfExists(dualMonoAudioPath(input));
+  const base = scratchBase(input);
+  const dir = dirname(base);
+  if (existsSync(dir)) {
+    const prefixes = [`${basename(base)}.latm`, `${basename(base)}.aac`];
+    for (const name of readdirSync(dir))
+      if (
+        name.endsWith(".audio") &&
+        prefixes.some((prefix) => name.startsWith(prefix))
+      )
+        removeIfExists(join(dir, name));
+  }
 }
 
 /**
@@ -1613,6 +1639,236 @@ function decodedPath(input: string): string {
  */
 function remuxedPath(input: string): string {
   return scratchPath(input, ".remux.mp4");
+}
+
+/**
+ * **デュアルモノの音声を 2 本のモノラル AAC に写して書く音声だけの TS** (`dual-mono-audio.splitDualMonoAudio`)。config0 のデュアルモノはデコードせずに分け、config2 のステレオは FFmpeg でモノラルに再エンコードする。
+ * 拡張子を動画のもの (`.ts`・`.m2ts`・`.mp4`) にしない (`files.ts` が録画と数えず、`storage-move.ts` が写さない)
+ */
+function dualMonoAudioPath(input: string): string {
+  return scratchPath(input, ".dual-mono.audio");
+}
+
+/**
+ * **AAC LATM を ADTS に写した音声だけの TS** (`latm-audio.ts`)。名前と拡張子はデュアルモノのものと同じく動画と数えない。
+ * 複数の LATM トラックがあるときは、2 本目から `.latm-2.audio` のように分ける
+ */
+function latmAudioPath(input: string, slot = 0): string {
+  return scratchPath(
+    input,
+    slot === 0 ? ".latm.audio" : `.latm-${slot + 1}.audio`,
+  );
+}
+
+/**
+ * **普通の AAC を、先頭にある途中のフレームを読み飛ばして音声だけの TS に写したもの** (`aac-copy.ts`)。
+ * 複数の AAC トラックがあるときは、2 本目から `.aac-2.audio` のように分ける
+ */
+function aacAudioPath(input: string, slot = 0): string {
+  return scratchPath(
+    input,
+    slot === 0 ? ".aac.audio" : `.aac-${slot + 1}.audio`,
+  );
+}
+
+/** 音声を準備した結果 */
+export interface PreparedEncodeAudio {
+  inputs: string[];
+  map: AudioMapEntry[];
+  sidecars: string[];
+  logs: { level: "log" | "warn"; text: string }[];
+  dropped: string[];
+  canceled: boolean;
+  /** ファイルを読めないなどの I/O 失敗。対応しない形式と分ける */
+  ioError: string | null;
+  /** 音声だけの TS の全フレームを無音に置き換えた (元の中身を読めない音声だった) */
+  replacedAll: boolean;
+  /** ステレオ区間のモノラルへの再エンコードに失敗し、無音に置き換えた区間がある */
+  reencodeFailed: boolean;
+}
+
+export interface PrepareEncodeAudioOptions {
+  source: string;
+  tracks: readonly EncodeAudio[];
+  dualMono: boolean;
+  signal: AbortSignal;
+  dualMonoPath: string;
+  latmPath: (slot: number) => string;
+  /** 普通の AAC を音声だけの TS に写すときの出力先。無ければ元の音声をそのまま写す (4K の詰め替え後など) */
+  aacPath?: (slot: number) => string;
+  recordingId: number;
+}
+
+/**
+ * **使う音声 1 本ずつについて、音声だけの TS を作るか元の音声を写すかを決める。**
+ * デュアルモノの 1 本目は 2 本のモノラル AAC に分ける。config0 はデコードせずに分け、
+ * config2 のステレオは FFmpeg でモノラルに再エンコードし、失敗した区間は無音のモノラルに置き換える。
+ * AAC LATM は ADTS に写し、普通の AAC は先頭にある途中のフレームを読み飛ばして音声だけの TS に写す。写せない音声は外す
+ */
+export async function prepareEncodeAudio(
+  options: PrepareEncodeAudioOptions,
+): Promise<PreparedEncodeAudio> {
+  const inputs: string[] = [];
+  const map: AudioMapEntry[] = [];
+  const sidecars: string[] = [];
+  const logs: { level: "log" | "warn"; text: string }[] = [];
+  const dropped: string[] = [];
+  let replacedAll = false;
+  let reencodeFailed = false;
+  const { source, tracks, dualMono, signal, recordingId } = options;
+  const log = (text: string): void => {
+    logs.push({ level: "log", text });
+  };
+  const logDropped = (
+    count: { frames: number; seconds: number } | undefined,
+    what: string,
+  ): void => {
+    if (count === undefined || count.frames <= 0) return;
+    logs.push({
+      level: "warn",
+      text: `${what}を ${count.frames} 個 (${count.seconds.toFixed(2)} 秒) 無音に置き換えました (録画 ${recordingId})`,
+    });
+  };
+  const addInput = (path: string): number => {
+    inputs.push(path);
+    sidecars.push(path);
+    return inputs.length;
+  };
+  const result = (
+    canceled = false,
+    ioError: string | null = null,
+  ): PreparedEncodeAudio => ({
+    inputs,
+    map,
+    sidecars,
+    logs,
+    dropped,
+    canceled,
+    ioError,
+    replacedAll,
+    reencodeFailed,
+  });
+  let latmSlot = 0;
+  let aacSlot = 0;
+
+  for (const [position, track] of tracks.entries()) {
+    if (signal.aborted) return result(true);
+    if (dualMono && position === 0) {
+      const path = options.dualMonoPath;
+      const split =
+        track.codec === "aac_latm"
+          ? await splitDualMonoLatm(
+              source,
+              path,
+              track.index,
+              signal,
+              track.pid,
+            )
+          : await splitDualMonoAudio(
+              source,
+              path,
+              track.index,
+              signal,
+              track.pid,
+            );
+      if (signal.aborted) {
+        removeIfExists(path);
+        return result(true);
+      }
+      const what =
+        track.codec === "aac_latm"
+          ? "AAC LATM の壊れたフレーム"
+          : "デュアルモノの壊れたフレーム";
+      if (split.kind === "split") {
+        const input = addInput(split.path);
+        map.push(
+          { input, stream: 0, title: 0, language: "jpn" },
+          { input, stream: 1, title: 1, language: "und" },
+        );
+        log(
+          `デュアルモノの音声を 2 本のモノラル AAC に写しました (${split.frames} フレーム。録画 ${recordingId})`,
+        );
+        logDropped(split.dropped, what);
+        if (split.frames > 0 && split.dropped.frames >= split.frames)
+          replacedAll = true;
+        if (split.reencodeFailed) reencodeFailed = true;
+      } else {
+        removeIfExists(path);
+        if (split.io === true) return result(false, split.reason);
+        dropped.push(split.reason);
+      }
+      continue;
+    }
+    const title = dualMono ? track.index + 1 : track.index;
+    if (track.codec === "aac_latm") {
+      const path = options.latmPath(latmSlot++);
+      const sidecar = await extractLatmAudio(
+        source,
+        path,
+        track.index,
+        signal,
+        track.pid,
+      );
+      if (signal.aborted) {
+        removeIfExists(path);
+        return result(true);
+      }
+      if (sidecar === null || "ioError" in sidecar) {
+        removeIfExists(path);
+        if (sidecar !== null && "ioError" in sidecar)
+          return result(false, sidecar.ioError);
+        dropped.push("AAC LATM を ADTS に写せませんでした");
+        continue;
+      }
+      const input = addInput(sidecar.path);
+      map.push({ input, stream: 0, title });
+      log(
+        `AAC LATM の音声を ADTS に写しました (${sidecar.frames} フレーム。録画 ${recordingId})`,
+      );
+      logDropped(sidecar.dropped, "AAC LATM の壊れたフレーム");
+      if (
+        sidecar.frames > 0 &&
+        (sidecar.dropped?.frames ?? 0) >= sidecar.frames
+      )
+        replacedAll = true;
+      continue;
+    }
+    if (
+      track.codec === "aac" &&
+      track.pid !== null &&
+      options.aacPath !== undefined
+    ) {
+      const path = options.aacPath(aacSlot++);
+      const copied = await copyAacAudio(source, path, track.pid, signal);
+      if (signal.aborted) {
+        removeIfExists(path);
+        return result(true);
+      }
+      if (copied.kind === "copied") {
+        const input = addInput(copied.path);
+        map.push({ input, stream: 0, title });
+        log(
+          copied.resyncs > 0
+            ? `AAC の音声を ADTS の音声だけの TS に写しました (${copied.frames} フレーム、同期の取り直し ${copied.resyncs} 回。録画 ${recordingId})`
+            : `AAC の音声を ADTS の音声だけの TS に写しました (${copied.frames} フレーム。録画 ${recordingId})`,
+        );
+      } else {
+        removeIfExists(path);
+        if (copied.io === true) return result(false, copied.reason);
+        dropped.push(`AAC の音声を写せませんでした (${copied.reason})`);
+      }
+      continue;
+    }
+    map.push({ input: 0, stream: track.index, title });
+  }
+  return result();
+}
+
+/** エンコードしたものに入っている音声の本数 (足す音声はこの後ろに並ぶ) */
+export function audioTrackCount(
+  options: Pick<EncodeOptions, "audioMap" | "audioStreams">,
+): number {
+  return options.audioMap?.length ?? options.audioStreams?.length ?? 0;
 }
 
 /**
@@ -2028,9 +2284,20 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   // スクランブルが掛かったまま録れていたら、ここで復号する (scramble.ts)
   /** 後始末で消す作業ファイル。元の TS を置き換えたときは残す側になるので null のまま */
   let decoded: string | null = null;
+  /** 音声の準備で作った音声だけの TS。エンコードが終わったら消す */
+  let audioSidecars: string[] = [];
+  const removeAudioSidecars = (): void => {
+    for (const path of audioSidecars) removeIfExists(path);
+    audioSidecars = [];
+  };
   /** 後から復号させたエージェント (`agents.id`)。有料の番組を復号できたとき、契約中にするのはこのエージェントのカード */
   let decodedBy: number | null = null;
   let sourceTs = input;
+  /**
+   * 音声を扱えず外したとき・全フレームを無音に置き換えたとき・ステレオ区間の再エンコードに一部でも失敗したとき・
+   * 途中から現れる音声を探せないか写せない・書き足せないときは、元の TS を残す (設定が keepOriginal=false でも)
+   */
+  let keepSource = false;
   /** `tlv` は ffmpeg に渡す前に MP4 に詰め替える 4K の局の録画 (`.mmts`)、`uhd` は映像が 4K の HEVC の録画 (`encodeInput`) */
   const { tlv, uhd } = encodeInput(input, aribServiceId(recording.service_id));
   /** 4K の局の録画 (`.mmts`) の字幕 (詰め替えた MP4 の時刻)。エンコードしたものの隣に置く (`writeCaptions`) */
@@ -2119,9 +2386,6 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
       recording.audios ?? [],
       recording.audio_type === DUAL_MONO,
     ),
-    audioChannels: (recording.audios ?? []).map((audio) =>
-      audioChannels(audio.componentType),
-    ),
     probeLead: programSpan(recording).programStart,
     mediaTitle: displayTitle(recording.name),
     uhd,
@@ -2187,7 +2451,9 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
 
   encodeOptions.probed = { duration: measured.duration, fps: measured.fps };
   encodeOptions.height = measured.height;
-  const liveAudio = await probeLiveAudio(
+  if (Number.isFinite(measured.formatStart))
+    encodeOptions.sourceStart = measured.formatStart;
+  const liveAudio = await probeEncodeAudio(
     sourceTs,
     encodeOptions.probeLead ?? 0,
   );
@@ -2225,7 +2491,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
    * CM 検出の無音は、エンコードする 1 本目の音声で測る (`cm-scan` の既定は音声の 1 本目)。1 本目が中身の無い音声だと、
    * 無音を測る出力もエンコードする出力と同じく書き出さずに溜め続ける。中身のある音声が 1 本も無ければ CM を探さない
    */
-  const silent = encodeOptions.audioStreams?.length === 0;
+  let silent = encodeOptions.audioStreams?.length === 0;
   const firstAudio = encodeOptions.audioStreams?.[0];
   const silenceAudio =
     firstAudio === undefined ? {} : { audioStream: `0:a:${firstAudio}` };
@@ -2244,6 +2510,86 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   if (displaySize !== undefined) encodeOptions.displaySize = displaySize;
 
   if (canceled.has(jobId)) return finishCanceled(jobId, decoded);
+
+  /*
+   * **音声を 1 本ずつ準備する。** デュアルモノは 2 本のモノラル AAC に分ける。
+   * config0 はデコードせずに分け、config2 のステレオは FFmpeg でモノラルに再エンコードする。
+   * AAC LATM は ADTS に写し、普通の AAC は先頭にある途中のフレームを読み飛ばして音声だけの TS に写す。
+   * それ以外は元の音声をそのまま写す。音声だけの TS を入力に足して `-c:a copy` で写す。
+   * 写せない音声は外し、音声を扱えないときだけ音声なしでエンコードする
+   */
+  if (!silent && liveAudio.length > 0) {
+    const prepared = await prepareEncodeAudio({
+      source: sourceTs,
+      tracks: usable,
+      dualMono: recording.audio_type === DUAL_MONO && !tlv,
+      signal,
+      dualMonoPath: dualMonoAudioPath(input),
+      latmPath: (slot) => latmAudioPath(input, slot),
+      ...(tlv ? {} : { aacPath: (slot: number) => aacAudioPath(input, slot) }),
+      recordingId: recording.id,
+    });
+    audioSidecars = prepared.sidecars;
+    for (const message of prepared.logs) {
+      if (message.level === "warn") console.warn(`[encode] ${message.text}`);
+      else console.log(`[encode] ${message.text}`);
+    }
+    if (prepared.canceled) {
+      removeAudioSidecars();
+      return finishCanceled(jobId, decoded);
+    }
+    if (prepared.ioError !== null) {
+      removeAudioSidecars();
+      failOrRequeue(
+        jobId,
+        recording,
+        `音声を読めませんでした: ${prepared.ioError}`,
+      );
+      return;
+    }
+    if (prepared.map.length === 0) {
+      const reason = prepared.dropped.join(" / ") || "no frames";
+      console.warn(
+        `[encode] 音声を写せませんでした。音声なしでエンコードします: ${reason} (録画 ${recording.id})`,
+      );
+      encodeOptions.audioStreams = [];
+      encodeOptions.audioMap = [];
+      encodeOptions.audioInputs = [];
+      removeAudioSidecars();
+      silent = true;
+      keepSource = true;
+    } else {
+      if (prepared.dropped.length > 0) {
+        keepSource = true;
+        console.warn(
+          `[encode] 音声を写せませんでした。この音声を外します: ${prepared.dropped.join(" / ")} (録画 ${recording.id})`,
+        );
+      }
+      if (prepared.replacedAll) {
+        keepSource = true;
+        console.warn(
+          `[encode] 音声の全フレームを無音に置き換えました。元の TS は残します (録画 ${recording.id})`,
+        );
+      }
+      if (prepared.reencodeFailed) {
+        keepSource = true;
+        console.warn(
+          `[encode] デュアルモノのステレオ区間をモノラルに再エンコードできませんでした。無音に置き換えた区間があるため、元の TS を残します (録画 ${recording.id})`,
+        );
+      }
+      encodeOptions.audioMap = prepared.map;
+      encodeOptions.audioInputs = prepared.inputs;
+    }
+  }
+  /*
+   * 先頭の探りで音声が 1 本も分からなかったときは、音声を全部使う (`-map 0:a`)。デュアルモノの記録でも、
+   * TLV/MMT や音声が分からないときは普通に写す (写し方は決められない)
+   */
+  const encodeAudioType =
+    tlv ||
+    (recording.audio_type === DUAL_MONO && encodeOptions.audioMap === undefined)
+      ? 1
+      : recording.audio_type;
 
   /*
    * **再エンコードでも、いま置いてあるもの (DB が指す最大 3 本) は消さない。** 出来上がってから置き換える (下の `placed`)。
@@ -2329,6 +2675,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   const cleanup = (): void => {
     for (const codec of codecs) removeWorking(codec);
     removeIfExists(decoded);
+    removeAudioSidecars();
   };
 
   /**
@@ -2433,7 +2780,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
         report,
         sourceTs,
         working,
-        recording.audio_type,
+        encodeAudioType,
         attempt.seek,
         codec,
         {
@@ -2498,7 +2845,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
           report,
           sourceTs,
           working,
-          recording.audio_type,
+          encodeAudioType,
           null,
           codec,
           { ...encodeOptions, hardware: plain },
@@ -2592,9 +2939,12 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
       ).code === 0 && existsSync(output);
     let done = await write(late);
     if (!done && late.length > 0) {
-      console.error(
-        "[encode] 途中から現れる音声を書き足せませんでした。足さずに置きます",
-      );
+      if (!signal.aborted) {
+        keepSource = true;
+        console.warn(
+          `[encode] 途中から現れる音声を書き足せませんでした。音声を足さずに置くため、元の TS を残します (録画 ${recording.id})`,
+        );
+      }
       done = (chapters !== null || rewrite) && (await write([]));
     }
     removeIfExists(file);
@@ -2663,9 +3013,11 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   /*
    * **途中から現れる音声 (野球中継の副音声など。`late-audio.ts`)。** エンコードと並行して録画全体を読み、
    * エンコードする ffmpeg が使わない音声 (先頭の探りで中身の無かったもの・上で外したもの) のうち、録画全体で中身のあるものを探す。
-   * 見つけた音声は仕上げ (`finish`) で、本編の物差し (先頭から捨てた長さ) に合わせて音声だけ Opus にし、チャプターと一緒に足す。
+   * 見つけた音声は仕上げ (`finish`) で、本編の物差し (先頭から捨てた長さ) に合わせて、
+   * 元の AAC のフレームを音声だけの TS に写し (`late-audio-copy.copyLateAudio`)、チャプターと一緒に足す。
+   * デュアルモノの音声は 2 本のモノラル AAC に分けて足す (1 つの音声だけの TS に 2 本の音声 PID を書く)。
    * 4K の局の録画 (`.mmts`) は MP4 に詰め替えたものが入力で、音声は MPT の 1 本だけなので読まない。先頭の探りで分からなければ探さない。
-   * 失敗しても足さないだけ
+   * 失敗したときは足さずに置き、元の TS を残す
    */
   const lateStop = new AbortController();
   const lateSignal = AbortSignal.any([signal, lateStop.signal]);
@@ -2685,12 +3037,15 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
             }),
           )
           .catch((error: unknown) => {
-            console.error(
-              `[encode] 途中から現れる音声を探せませんでした。足さずに置きます: ${error}`,
-            );
+            if (!lateSignal.aborted) {
+              keepSource = true;
+              console.error(
+                `[encode] 途中から現れる音声を探せませんでした。足さずに置き、元の TS を残します: ${error}`,
+              );
+            }
             return [];
           });
-  /** 先頭から捨てた長さごとの、足す音声。コーデックが違っても捨てた長さが同じなら 1 回だけエンコードする */
+  /** 先頭から捨てた長さごとの、足す音声。捨てた長さが同じなら 1 回だけ写す */
   const lateBySkip = new Map<number, Promise<ExtraAudio[]>>();
   const lateTracks = (skip: number): Promise<ExtraAudio[]> => {
     let tracks = lateBySkip.get(skip);
@@ -2700,24 +3055,52 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
         const made: ExtraAudio[] = [];
         const found = await lateFound;
         if (found.length > 0)
-          setStep(jobId, "途中から始まる音声をエンコードしています");
+          setStep(jobId, "途中から始まる音声を写しています");
         for (const late of found) {
+          // 拡張子は .mka のまま (中身は TS。ffmpeg が中身で判別し、files/storage-move の作業ファイルの目印に合わせる)
           const path = `${workingOf(codecs[0]!)}.audio-${late.es.pid}-${n}.mka`;
           const offset = lateOffset(late.es, measured.formatStart, skip);
-          const wrote = await encodeLateAudio(
-            sourceTs,
-            late,
+          const prepared = await prepareLateAudio(late, {
+            source: sourceTs,
+            output: path,
             offset,
-            path,
-            lateSignal,
-          ).catch((error: unknown) => {
+            signal: lateSignal,
+          }).catch((error: unknown) => {
             console.error(
               `[encode] 途中から現れる音声を足せませんでした: ${error}`,
             );
             removeIfExists(path);
-            return false;
+            return null;
           });
-          if (wrote) made.push({ path, title: late.title });
+          if (prepared === null) {
+            if (!lateSignal.aborted) {
+              keepSource = true;
+              console.warn(
+                `[encode] 途中から現れる音声 (PID ${late.es.pid}) を写せませんでした。この音声を足さず、元の TS を残します (録画 ${recording.id})`,
+              );
+            }
+          } else {
+            if (prepared.reencodeFailed) {
+              keepSource = true;
+              console.warn(
+                `[encode] 途中から現れる音声のステレオ区間をモノラルに再エンコードできませんでした。無音に置き換えた区間があるため、元の TS を残します (録画 ${recording.id} / PID ${late.es.pid})`,
+              );
+            } else if (prepared.replacedAll) {
+              keepSource = true;
+              console.warn(
+                `[encode] 途中から現れる音声 (PID ${late.es.pid}) の全フレームを無音に置き換えたため、元の TS を残します (録画 ${recording.id})`,
+              );
+            }
+            for (const track of prepared.tracks)
+              made.push({
+                path: track.path,
+                ...(track.stream === undefined ? {} : { stream: track.stream }),
+                title: track.title,
+                ...(track.language === undefined
+                  ? {}
+                  : { language: track.language }),
+              });
+          }
         }
         return made;
       })();
@@ -2726,14 +3109,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
     return tracks;
   };
   /** エンコードしたものに入っている音声の本数 (`buildArgs`)。足す音声はこの後ろに並ぶ */
-  const liveCount = encodeOptions.audioStreams?.length ?? 0;
-  // デュアルモノは 1 本目を左右 2 本に割る (中身のある音声が分からなくても 2 本)。中身のある音声が 1 本も無ければ 0 本
-  const mainAudios =
-    encodeOptions.audioStreams?.length === 0
-      ? 0
-      : recording.audio_type === DUAL_MONO
-        ? Math.max(liveCount, 1) + 1
-        : liveCount;
+  const mainAudios = audioTrackCount(encodeOptions);
 
   /**
    * 1 本目。CM を一緒に探し、エンコードし終えたら境目を決め、仕上げる。ほかのコーデックはこれが終わるのを待ってから
@@ -2787,10 +3163,11 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   const settledTasks = await Promise.allSettled([firstTask, ...otherTasks]);
   // 足す音声はもう使わない。まだ書いている途中なら止め (どのコーデックも落ちたとき)、書いたものを消す
   lateStop.abort();
+  const latePaths = new Set<string>();
   for (const tracks of lateBySkip.values())
     // 作れなかった音声の例外は、仕上げ (`finish`) の例外として下の `thrown` で見る。ここで出すと `cleanup` を通らない
-    for (const track of await tracks.catch(() => []))
-      removeIfExists(track.path);
+    for (const track of await tracks.catch(() => [])) latePaths.add(track.path);
+  for (const path of latePaths) removeIfExists(path);
   const thrown = settledTasks.find((task) => task.status === "rejected");
   if (thrown !== undefined) {
     cleanup();
@@ -2867,6 +3244,7 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
   const failure = failureText();
   if (placed.length === 0) {
     removeIfExists(decoded);
+    removeAudioSidecars();
     failOrRequeue(jobId, recording, failure ?? "エンコードできませんでした");
     return;
   }
@@ -2979,8 +3357,9 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
     });
   }
 
-  // 復号した TS は作業用。元の TS は残したままなので、やり直せる
+  // 復号した TS、デュアルモノ・AAC LATM・普通の AAC の音声だけの TS は作業用。元の TS は残したままなので、やり直せる
   removeIfExists(decoded);
+  removeAudioSidecars();
 
   // 取れなくても致命的ではない
   const size = fileSize(output) ?? 0;
@@ -3053,7 +3432,12 @@ async function runJob(jobId: number, start: Placed | null): Promise<void> {
 
   // 落ちたコーデックがあれば元の TS は消さない (再エンコードすれば全部作り直せるように)。
   // 取り込んだ TS はユーザーのファイルなので、設定に関係なく消さない (`source.ownsTs`)
-  if (!settings().keepOriginal && failure === null && ownsTs(recording)) {
+  if (
+    !settings().keepOriginal &&
+    failure === null &&
+    !keepSource &&
+    ownsTs(recording)
+  ) {
     // 消せなければ (Windows でほかの処理が開いている)、元の TS は行ごと残す。エンコードは終わっているので失敗にしない
     try {
       removeIfExists(recording.ts_path);

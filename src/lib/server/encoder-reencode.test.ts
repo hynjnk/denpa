@@ -10,7 +10,15 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { concatBytes } from "@danything/arib/bytes";
+import {
+  DUAL_ADTS,
+  splitAdtsFrames,
+} from "@danything/arib/audio-test-fixtures";
+import { packetize, patSection, programMap } from "@danything/arib/synth";
+import { silentAac } from "@danything/arib/synth-av";
 import { eq, sql } from "drizzle-orm";
+import { buildTs as buildPesTs } from "./audio-test-support";
 
 /**
  * **再エンコードは出来上がってから前のものと置き換える** (`encoder.runJob`、#3238)。偽 ffmpeg (`tests/fake/ffmpeg.sh`) で通す。
@@ -22,13 +30,19 @@ const failFile = join(root, "fail");
 const silentFile = join(root, "silent");
 /** 置いてあれば、偽 ffmpeg はエンコードするときに進み具合を 1 回だけ出し、自分の PID をここに書いて動き続ける */
 const hangFile = join(root, "hang");
+/** 置いてあれば、偽 ffmpeg はステレオ区間のモノラルへの再エンコード (`pan=mono`) だけ失敗する */
+const stereoFailFile = join(root, "stereo-fail");
+/** 置いてあれば、偽 ffmpeg は途中から現れる音声を足す書き直し (`-c copy` と `.mka` の入力) だけ失敗する */
+const lateMergeFailFile = join(root, "late-merge-fail");
+/** 偽 ffmpeg が受けたエンコードの引数 */
+const encodeArgsFile = join(root, "encode-args");
 /*
  * 偽 ffmpeg に失敗の目印 (`FAKE_FFMPEG_FAIL_FILE`) を渡す包み。Bun.spawn は、テストの中で足した `process.env` を子に渡さない
  */
 const ffmpeg = join(root, "ffmpeg.sh");
 writeFileSync(
   ffmpeg,
-  `#!/bin/sh\n[ -f '${silentFile}' ] && exit 1\nif [ -f '${hangFile}' ]; then case "$*" in *.encoding*) echo $$ > '${hangFile}'; printf 'frame=1\\nprogress=continue\\n' >&3; exec sleep 600;; esac; fi\nFAKE_FFMPEG_FAIL_FILE='${failFile}' exec '${join(process.cwd(), "tests/fake/ffmpeg.sh")}' "$@"\n`,
+  `#!/bin/sh\n[ -f '${silentFile}' ] && exit 1\nif [ -f '${stereoFailFile}' ] && printf '%s\\n' "$@" | grep -q -- 'pan=mono'; then exit 1; fi\nif [ -f '${lateMergeFailFile}' ] && printf '%s\\n' "$@" | grep -qx -- 'copy' && printf '%s\\n' "$@" | grep -q -- '\\.mka'; then exit 1; fi\nif [ -f '${hangFile}' ]; then case "$*" in *.encoding*) echo $$ > '${hangFile}'; printf 'frame=1\\nprogress=continue\\n' >&3; exec sleep 600;; esac; fi\nFAKE_FFMPEG_ENCODE_ARGS_FILE='${encodeArgsFile}' FAKE_FFMPEG_FAIL_FILE='${failFile}' exec '${join(process.cwd(), "tests/fake/ffmpeg.sh")}' "$@"\n`,
   { mode: 0o755 },
 );
 const { config } = await import("./config");
@@ -70,6 +84,79 @@ function writeTs(): void {
     ts,
     Buffer.concat(Array.from({ length: 64 }, () => Buffer.from(packet))),
   );
+}
+
+/** 音声の ES を宣言するだけで中身 (PES) が無い TS */
+function writeDeclaredAudioTs(): void {
+  writeFileSync(
+    ts,
+    concatBytes([
+      packetize(0, patSection([[1, 0x100]])),
+      packetize(
+        0x100,
+        programMap(1, 0x1fff, [
+          [0x02, 0x200],
+          [0x0f, 0x110],
+        ]),
+      ),
+    ]),
+  );
+}
+
+/**
+ * 音声の PES を並べた TS。`lateFrames` を渡すと、2 秒ほど後の時刻から 2 本目の音声 (PID 0x111) を足す。
+ * `audioFrames` は PID 0x110 に並べる
+ */
+function writeAudioTs(options: {
+  audioFrames: readonly Uint8Array[];
+  lateFrames?: readonly Uint8Array[];
+}): void {
+  const BASE = 10 * 90_000;
+  const packets = options.audioFrames.map((data, i) => ({
+    pid: 0x110,
+    pts: BASE + i * 1920,
+    data,
+  }));
+  if (options.lateFrames !== undefined) {
+    const start = BASE + 2 * 90_000;
+    options.lateFrames.forEach((data, i) =>
+      packets.push({ pid: 0x111, pts: start + i * 1920, data }),
+    );
+  }
+  const streams: [number, number][] = [
+    [0x02, 0x200],
+    [0x0f, 0x110],
+    ...(options.lateFrames === undefined
+      ? []
+      : [[0x0f, 0x111] as [number, number]]),
+  ];
+  writeFileSync(ts, buildPesTs(streams, packets));
+}
+
+/** 偽 ffmpeg が受けた引数のうち、エンコードするものだけ (`.encoding` を含む) */
+function encodeArgs(file: string): string[][] {
+  return readFileSync(file, "utf8")
+    .split("---\n")
+    .filter((block) => block.trim() !== "")
+    .map((block) => block.split("\n").filter((line) => line !== ""))
+    .filter((args) => args.includes("-progress"));
+}
+
+/** ffprobe が音声 1 本 (PID 0x110) を返す偽物 */
+function audioProbe(codec: string, duration = "1.0"): string {
+  const path = join(root, `ffprobe-${codec}.sh`);
+  writeFileSync(
+    path,
+    `#!/bin/sh
+case "$*" in
+  *"-select_streams a"*) printf '{"streams":[{"channels":2,"id":"0x110","codec_name":"${codec}"}]}\n' ;;
+  *"format=duration"*) printf 'duration=${duration}\nstart_time=0.0\n' ;;
+  *) printf 'avg_frame_rate=30/1\nwidth=320\nheight=180\nstart_time=0.0\nsample_aspect_ratio=1:1\n' ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return path;
 }
 
 /** 前にエンコードし終えた録画。置き場に前のものを置いて、行がそれを指す */
@@ -125,6 +212,9 @@ afterEach(() => {
   rmSync(failFile, { force: true });
   rmSync(silentFile, { force: true });
   rmSync(hangFile, { force: true });
+  rmSync(stereoFailFile, { force: true });
+  rmSync(lateMergeFailFile, { force: true });
+  rmSync(encodeArgsFile, { force: true });
   saveSettings({ codecs: ["av1"], keepOriginal: true });
 }, 60_000);
 saveSettings({ codecs: ["av1"], keepOriginal: true });
@@ -301,4 +391,341 @@ test("選ぶコーデックを減らしたら、置き換わらなかった前�
   expect(rec.alt_path).toBeNull();
   expect(existsSync(h264)).toBe(false);
   expect(readFileSync(av1, "utf8")).not.toBe(PREVIOUS);
+}, 60_000);
+
+test("音声が分からないときは全部の音声を写し、デュアルモノの metadata でも例外にしない", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm().update(recordings).set({ audio_type: 2 }).run();
+  const job = await reencode();
+  expect(job.state).toBe("done");
+  expect(existsSync(av1)).toBe(true);
+  const args = encodeArgs(encodeArgsFile).at(-1)!;
+  expect(args[args.indexOf("-c:a") + 1]).toBe("copy");
+  expect(args).toContain("0:a");
+  expect(existsSync(ts)).toBe(false);
+  expect(row().ts_path).toBeNull();
+}, 60_000);
+
+test("音声を宣言するだけで中身が無い録画は、確認できた音声なしとして映像だけを書く", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  writeDeclaredAudioTs();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    const args = encodeArgs(encodeArgsFile).at(-1)!;
+    expect(args).not.toContain("-c:a");
+    expect(args).not.toContain("0:a");
+    expect(existsSync(ts)).toBe(false);
+    expect(row().ts_path).toBeNull();
+  } finally {
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("AAC LATM を写せない録画は、音声なしの MKV にして元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac_latm");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(readFileSync(av1, "utf8")).not.toBe(PREVIOUS);
+    const args = encodeArgs(encodeArgsFile).at(-1)!;
+    expect(args).not.toContain("-c:a");
+    expect(args).not.toContain("0:a");
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(existsSync(`${av1}.${job.id}.av1.encoding`)).toBe(false);
+  } finally {
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("デュアルモノの一部のステレオ区間をモノラルに再エンコードできなくても、元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm().update(recordings).set({ audio_type: 2 }).run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  writeFileSync(stereoFailFile, "");
+  const dual = splitAdtsFrames(DUAL_ADTS)[0]!;
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, (_, i) =>
+      i % 2 === 0 ? dual : silentAac(),
+    ),
+  });
+  const warnings = spyOn(console, "warn");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(
+      warnings.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("再エンコードできませんでした") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    warnings.mockRestore();
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("1 フレームだけの壊れたデュアルモノ (再エンコード失敗ではない) では元の TS を残さない", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm().update(recordings).set({ audio_type: 2 }).run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  const dual = splitAdtsFrames(DUAL_ADTS)[0]!;
+  const broken = new Uint8Array(dual);
+  broken.fill(0, 7);
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, (_, i) =>
+      i % 2 === 0 ? dual : broken,
+    ),
+  });
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(false);
+    expect(row().ts_path).toBeNull();
+  } finally {
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("途中から現れるデュアルモノのステレオ区間をモノラルに再エンコードできなくても、元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm()
+    .update(recordings)
+    .set({
+      audio_type: 1,
+      audios: [{ componentType: 1 }, { componentType: 2 }],
+    })
+    .run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  writeFileSync(stereoFailFile, "");
+  const dual = splitAdtsFrames(DUAL_ADTS)[0]!;
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, () => silentAac()),
+    lateFrames: Array.from({ length: 50 }, (_, i) =>
+      i % 2 === 0 ? dual : silentAac(),
+    ),
+  });
+  const warnings = spyOn(console, "warn");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(
+      warnings.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("途中から現れる音声のステレオ区間") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    warnings.mockRestore();
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("途中から現れる音声を写せなくても、元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm()
+    .update(recordings)
+    .set({
+      audio_type: 1,
+      audios: [{ componentType: 1 }, { componentType: 2 }],
+    })
+    .run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, () => silentAac()),
+    lateFrames: Array.from({ length: 50 }, () => silentAac()),
+  });
+  const late = await import("./late-audio");
+  const prepare = spyOn(late, "prepareLateAudio").mockResolvedValueOnce(null);
+  const warnings = spyOn(console, "warn");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(prepare).toHaveBeenCalled();
+    expect(
+      warnings.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("途中から現れる音声") &&
+            String(arg).includes("写せませんでした") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    warnings.mockRestore();
+    prepare.mockRestore();
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("途中から現れる音声を書き足せなくても、音声を足さずに置いて元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm()
+    .update(recordings)
+    .set({
+      audio_type: 1,
+      audios: [{ componentType: 1 }, { componentType: 2 }],
+    })
+    .run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac", "600.0");
+  writeFileSync(lateMergeFailFile, "");
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, () => silentAac()),
+    lateFrames: Array.from({ length: 50 }, () => silentAac()),
+  });
+  const warnings = spyOn(console, "warn");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(readFileSync(av1, "utf8")).not.toBe(PREVIOUS);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(
+      warnings.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("途中から現れる音声を書き足せませんでした") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    warnings.mockRestore();
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("途中から現れる音声の全フレームを無音に置き換えたら、元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm()
+    .update(recordings)
+    .set({
+      audio_type: 1,
+      audios: [{ componentType: 1 }, { componentType: 2 }],
+    })
+    .run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, () => silentAac()),
+    lateFrames: Array.from({ length: 50 }, () => silentAac()),
+  });
+  const late = await import("./late-audio");
+  const prepare = spyOn(late, "prepareLateAudio").mockImplementationOnce(
+    async (_late, options) => ({
+      path: options.output,
+      tracks: [{ path: options.output, title: "副音声" }],
+      reencodeFailed: false,
+      replacedAll: true,
+    }),
+  );
+  const warnings = spyOn(console, "warn");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(prepare).toHaveBeenCalled();
+    expect(
+      warnings.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("全フレームを無音に置き換えた") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    warnings.mockRestore();
+    prepare.mockRestore();
+    config.ffprobe = savedProbe;
+  }
+}, 60_000);
+
+test("録画全体から途中から現れる音声を探せなくても、元の TS を残す", async () => {
+  seed();
+  saveSettings({ codecs: ["av1"], keepOriginal: false });
+  orm()
+    .update(recordings)
+    .set({
+      audio_type: 1,
+      audios: [{ componentType: 1 }, { componentType: 2 }],
+    })
+    .run();
+  const savedProbe = config.ffprobe;
+  config.ffprobe = audioProbe("aac");
+  writeAudioTs({
+    audioFrames: Array.from({ length: 50 }, () => silentAac()),
+    lateFrames: Array.from({ length: 50 }, () => silentAac()),
+  });
+  const late = await import("./late-audio");
+  const realScan = late.scanAudioEs;
+  const scan = spyOn(late, "scanAudioEs").mockImplementation(
+    (path, signal, limit) => {
+      if (limit === undefined) return Promise.reject(new Error("scan failed"));
+      return realScan(path, signal, limit);
+    },
+  );
+  const errors = spyOn(console, "error");
+  try {
+    const job = await reencode();
+    expect(job.state).toBe("done");
+    expect(existsSync(av1)).toBe(true);
+    expect(existsSync(ts)).toBe(true);
+    expect(row().ts_path).toBe(ts);
+    expect(scan.mock.calls.some((call) => call.length < 3)).toBe(true);
+    expect(
+      errors.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            String(arg).includes("途中から現れる音声を探せませんでした") &&
+            String(arg).includes("元の TS を残します"),
+        ),
+      ),
+    ).toBe(true);
+  } finally {
+    errors.mockRestore();
+    scan.mockRestore();
+    config.ffprobe = savedProbe;
+  }
 }, 60_000);
