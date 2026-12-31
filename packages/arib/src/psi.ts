@@ -169,8 +169,9 @@ export class SectionAssembler {
       // pointer_field の手前は前のセクションの続き
       this.append(payload.subarray(1, 1 + pointer));
       const done = this.flush();
-      // コピーする。パケットは届いたチャンクの一部を指し、チャンクのバッファは使い回される (PacketStream)
-      this.buffer = payload.slice(1 + pointer);
+      // コピーする。パケットは届いたチャンクの一部を指し、チャンクのバッファは使い回される (PacketStream)。
+      // Buffer の slice はコピーではなく元のバッファへの参照を返すので、新しい Uint8Array に写す
+      this.buffer = new Uint8Array(payload.subarray(1 + pointer));
       const next = this.flush();
       if (done.length === 0) return next;
       return next.length === 0 ? done : [...done, ...next];
@@ -195,8 +196,8 @@ export class SectionAssembler {
       }
       const length = 3 + (u16(this.buffer, 1) & 0x0fff);
       if (this.buffer.length < length) return sections ?? NONE;
-      const section = this.buffer.slice(0, length);
-      this.buffer = this.buffer.slice(length);
+      const section = new Uint8Array(this.buffer.subarray(0, length));
+      this.buffer = new Uint8Array(this.buffer.subarray(length));
       // 壊れたセクションを読むと嘘の局が並ぶので、CRC を通ったものだけ使う
       const syntax = (section[1]! & 0x80) !== 0;
       if ((this.crc === "syntax" && !syntax) || crc32(section) === 0) {
@@ -302,7 +303,8 @@ export class PacketStream {
     // 同期が取れないまま溜め込まないよう、先頭を探せるぶんだけ残す
     const from = Math.max(at, total - PACKET * CONFIRM);
     if (from >= split) {
-      this.rest = chunk.slice(from - split);
+      // Buffer の slice はコピーではなく元のバッファへの参照を返すので、新しい Uint8Array に写す
+      this.rest = new Uint8Array(chunk.subarray(from - split));
     } else {
       // チャンクが短くて、前の残りの途中から残す
       const rest = new Uint8Array(total - from);
@@ -735,7 +737,7 @@ function parseNitSection(section: Uint8Array): NitSection | null {
     name,
     remoteControlKeyId,
     transportStreams,
-    raw: section.slice(),
+    raw: new Uint8Array(section),
   };
 }
 

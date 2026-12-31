@@ -424,6 +424,28 @@ describe("パケットの切り分け (チャンクをコピーしない)", () =
     expect(actual).toEqual(expected);
   });
 
+  test("Buffer を使い回しても、境目をまたぐパケットが欠けない", () => {
+    const packets = Array.from({ length: 10 }, (_, index) => {
+      const packet = new Uint8Array(188).fill(index + 1);
+      packet[0] = 0x47;
+      return packet;
+    });
+    const data = new Uint8Array(packets.length * 188);
+    for (const [index, packet] of packets.entries())
+      data.set(packet, index * 188);
+    const stream = new PacketStream();
+    const actual: number[][] = [];
+    const buffer = Buffer.alloc(300);
+    for (let at = 0; at < data.length; at += buffer.length) {
+      const length = Math.min(buffer.length, data.length - at);
+      buffer.set(data.subarray(at, at + length));
+      for (const packet of stream.feed(buffer.subarray(0, length)))
+        actual.push([...packet]);
+      buffer.fill(0xee);
+    }
+    expect(actual).toEqual(packets.map((packet) => [...packet]));
+  });
+
   test("関係ないパケットには配列を作らない", () => {
     const assembler = new SectionAssembler(0x0011);
     const nit = packetize(

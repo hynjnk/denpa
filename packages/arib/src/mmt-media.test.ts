@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { dualMonoAsc } from "./audio-test-fixtures.js";
 import {
   CLOCK,
   LatmReader,
@@ -128,6 +129,13 @@ describe("LatmReader", () => {
     const latm = new LatmReader();
     expect(latm.read(latmElement([1, 2]))).toBeNull();
     expect(latm.read(latmElement([1, 2, 3], asc).subarray(0, 6))).toBeNull();
+  });
+
+  test("channelConfiguration = 0 (PCE) の設定は読まない", () => {
+    const latm = new LatmReader();
+    expect(latm.read(latmElement([1, 2, 3], dualMonoAsc()))).toBeNull();
+    // 同じ設定を前提にする次の要素も読まない
+    expect(latm.read(latmElement([4, 5]))).toBeNull();
   });
 });
 
