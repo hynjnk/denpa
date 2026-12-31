@@ -164,7 +164,7 @@ export function within(root: string, path: string): boolean {
 }
 
 /**
- * **元の TS から作る作業ファイルの名前の元** (`<これ>.decoded.m2ts`・`<これ>.remux.mp4`・`<これ>.<ジョブ>.chapters.txt`)。
+ * **元の TS から作る作業ファイルの名前の元** (`<これ>.decoded.m2ts`・`<これ>.remux.mp4`・`<これ>.dual-mono.audio`・`<これ>.latm.audio`・`<これ>.latm-2.audio`・`<これ>.aac.audio`・`<これ>.aac-2.audio`・`<これ>.<ジョブ>.chapters.txt`)。
  * 置き場 (`RAW_DIR`・`ENCODED_DIR`) の中の TS は今までどおりその隣に作る。**置き場の外の TS (取り込んだもの。`ts-import.ts`) は
  * `RAW_DIR/.import/` の下に作り、ユーザーのフォルダには書かない。** 名前はパスのハッシュと元の名前で、同じ TS なら同じ名前になる
  * (落ちたあとの後始末 (`encoder.clearScratch`) が同じ名前を消せる)。動画の拡張子で終わるものは、置き場の片付け (`files.sweepLeftovers`) では消えない

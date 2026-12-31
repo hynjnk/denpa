@@ -108,12 +108,13 @@ denpa)
     # 経路を 1 つずつなぞったもので、部品が欠けていればここで落ちる。経路を足したら、ここにも足す
     run /usr/local/bin/ffprobe -v error -show_format -show_streams -of json in.ts > /dev/null
     run /usr/local/bin/ffprobe -v error -select_streams v -show_frames -read_intervals %+1 -of json in.ts > /dev/null
-    # 録画のエンコード (encoder.ts)。H.264 は 2 ヶ国語の音声の分け方も通す
-    ff -i in.ts -vf bwdif,scale=-2:720,setsar=1,format=yuv420p -c:v libx264 -preset ultrafast \
-        -filter_complex "channelsplit[FL][FR];[FL]aformat=channel_layouts=mono[FLm];[FR]aformat=channel_layouts=mono[FRm]" \
-        -map 0:v -map "[FLm]" -map "[FRm]" -c:a libopus -b:a 96k -f matroska h264.mkv
+    # 録画のエンコード (encoder.ts)。音声はデコードも再エンコードもせず写す (`-c:a copy`)。
+    # H.264 は音声だけの TS を 2 つ目の入力にして写す (デュアルモノや LATM を ADTS に写した sidecar と同じ形)
+    ff -i in.ts -vn -map 0:a:0 -c:a copy -f mpegts audio.ts
+    ff -i in.ts -i audio.ts -vf bwdif,scale=-2:720,setsar=1,format=yuv420p -c:v libx264 -preset ultrafast \
+        -map 0:v:0 -map 1:a:0 -c:a copy -f matroska h264.mkv
     ff -i in.ts -vf bwdif,scale=-2:720,format=yuv420p10le -c:v libsvtav1 -preset 12 \
-        -c:a libopus -f matroska av1.mkv
+        -c:a copy -f matroska av1.mkv
     ff -i av1.mkv -f null -
     # エンコーダを測る (encode-measure.ts)。エンコードする回の `-benchmark` の行と、元と比べる回の xpsnr の輝度が読めるか
     bench=$(run /usr/local/bin/ffmpeg -hide_banner -nostdin -nostats -benchmark -y -i in.ts -map 0:v:0 -an -sn \
@@ -156,15 +157,27 @@ denpa)
         await Bun.write("chapters.txt", ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=A\n");
     '
     ff -i h264.mkv -i chapters.txt -map 0 -map_chapters 1 -c copy -f matroska chapters.mkv
-    # 途中から現れる音声 (late-audio.ts の lateAudioArgs) を音声だけにし、チャプターと一緒に足す (chapterArgs の extra)。
-    # in.ts の音声の PID は mpegts の muxer の既定の 0x101 (257)、先頭の時刻は 1.4 秒。h264.mkv の音声は左右に割った 2 本なので、足す音声は a:2
-    # 本物は 1 つ目の出力をパイプで渡す。渡す間は 1 時間 (PIPE_SHIFT) を足しておく
-    ff -copyts -itsoffset 3598.600000 -skip_initial_bytes 0 -i in.ts -map 0:i:257 \
-        -ar 48000 -ac 2 -c:a pcm_s16le -f matroska late-pcm.mka
-    ff -copyts -itsoffset -3600 -f matroska -i late-pcm.mka -map 0:a:0 \
-        -af aresample=async=1:first_pts=0 -c:a libopus -b:a 256k -f matroska late.mka
-    ff -copyts -i h264.mkv -i chapters.txt -i late.mka -map "0:v?" -map "0:a?" -map 2:a -map "0:s?" \
-        -map_chapters 1 -metadata:s:a:2 title=副音声 -c copy -f matroska late.mkv
+    # 途中から現れる音声 (late-audio-copy.ts の copyLateAudio) は ADTS のフレームをそのまま音声だけの TS に写し、
+    # チャプターと一緒に -c copy で足す (chapterArgs の extra)。
+    # in.ts の音声の PID は mpegts の muxer の既定の 0x101 (257)、先頭の時刻は 1.4 秒。copyLateAudio と同じく本編の 0 秒に合わせ、
+    # TS の muxer の既定の遅れ (1.4 秒) を足さない。h264.mkv の音声は 1 本なので、足す音声は a:1
+    ff -copyts -itsoffset -1.4 -i in.ts -map 0:i:257 -c:a copy -muxdelay 0 -muxpreload 0 -f mpegts late.ts
+    ff -copyts -i h264.mkv -i chapters.txt -i late.ts -map "0:v?" -map "0:a?" -map 2:a -map "0:s?" \
+        -map_chapters 1 -metadata:s:a:1 title=副音声 -c copy -f matroska late.mkv
+    # 録画の音声は写すだけで AAC のまま、足した音声も AAC のまま並ぶ
+    late_streams=$(run /usr/local/bin/ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 late.mkv)
+    [ "$(grep -c '^h264,video$' <<< "$late_streams")" = 1 ] || { echo "late.mkv に映像がありません" >&2; exit 1; }
+    [ "$(grep -c '^aac,audio$' <<< "$late_streams")" = 2 ] || { echo "late.mkv の音声が AAC 2 本ではありません" >&2; echo "$late_streams" >&2; exit 1; }
+    [ -n "$(run /usr/local/bin/ffprobe -v error -select_streams a:1 -show_entries packet=pts_time -of csv=p=0 late.mkv | head -n 1)" ] \
+        || { echo "late.mkv の音声に時刻がありません" >&2; exit 1; }
+    # 写した音声をデコードしても無音にならない (中身が変わっていない)
+    ff -i late.mkv -map 0:a:0 -f s16le pcm.s16
+    run /usr/local/bin/bun -e '
+        const pcm = new Int16Array(await Bun.file("pcm.s16").arrayBuffer());
+        let max = 0;
+        for (const sample of pcm) max = Math.max(max, Math.abs(sample));
+        if (max < 1000) process.exit(1);
+    '
     # サムネイル (metadata.ts) と、それを切り抜きに見立てた AVIF (clips.ts)
     ff -ss 1 -i in.ts -vf field=top,thumbnail,scale=320:-2,setsar=1 -frames:v 1 thumb.jpg
     # 切り抜きを受けたときの、読めるかだけの確かめ (clips.ts の readableArgs)
@@ -188,7 +201,7 @@ denpa)
     docker run --rm "${bun[@]}" -v "$PWD:/src:ro" -w /src -e FFMPEG=/usr/local/bin/ffmpeg --entrypoint /usr/local/bin/bun "$image" \
         test ./packages/arib/src/cm-scan-ffmpeg.test.ts
     run /usr/local/bin/bun -e '
-        for (const name of ["in.ts", "h264.mkv", "av1.mkv", "live.mp4", "uhd.mp4", "stream.mp4", "audio.aac", "chapters.mkv", "late.mka", "late.mkv", "thumb.jpg", "full.avif", "small.avif", "layered.avif", "layered-small.avif"]) {
+        for (const name of ["in.ts", "audio.ts", "h264.mkv", "av1.mkv", "live.mp4", "uhd.mp4", "stream.mp4", "audio.aac", "chapters.mkv", "late.ts", "late.mkv", "thumb.jpg", "full.avif", "small.avif", "layered.avif", "layered-small.avif"]) {
             const size = Bun.file(name).size;
             console.log(`${name}: ${size} バイト`);
             if (size === 0) process.exit(1);

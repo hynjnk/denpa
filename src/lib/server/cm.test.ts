@@ -181,6 +181,34 @@ describe("チャプターを書き直す", () => {
     ).toContain("-map 1:a -map 0:s? -map_chapters -1 -c copy");
   });
 
+  test("1 つの音声だけの TS に 2 本の音声があるときは、1 回だけ開いて stream を分けて写す", () => {
+    const args = chapterArgs("/a.mkv", "/c.txt", "/o.mkv", {
+      audios: 2,
+      tracks: [
+        {
+          path: "/late.mka",
+          stream: 0,
+          title: "主音声 (日本語)",
+          language: "jpn",
+        },
+        {
+          path: "/late.mka",
+          stream: 1,
+          title: "副音声 (英語)",
+          language: "und",
+        },
+      ],
+    }).join(" ");
+    expect(args).toContain("-copyts -i /a.mkv -i /c.txt -i /late.mka");
+    expect(args.split("-i /late.mka")).toHaveLength(2);
+    expect(args).toContain(
+      "-map 0:v? -map 0:a? -map 2:a:0 -map 2:a:1 -map 0:s?",
+    );
+    expect(args).toContain(
+      "-metadata:s:a:2 title=主音声 (日本語) -metadata:s:a:2 language=jpn -metadata:s:a:3 title=副音声 (英語) -metadata:s:a:3 language=und",
+    );
+  });
+
   test("足す音声が無ければ -copyts を付けない", () => {
     expect(chapterArgs("/a.mkv", null, "/o.mkv")).not.toContain("-copyts");
   });

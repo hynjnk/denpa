@@ -38,7 +38,7 @@ export interface PlayOffer {
   /** `file` のとき、どのファイルか */
   source?: EncodedSource;
   /**
-   * 中身の codecs (`avc1.640028,opus`)。`file` は入れ物 (Matroska / WebM) の、`stream` は fMP4 の。
+   * 中身の codecs (`avc1.640028,mp4a.40.2`)。`file` は入れ物 (Matroska / WebM) の、`stream` は fMP4 の。
    * 画面が `canPlayType` / `msePlayable` に問い合わせるのに使う。`file` で中身を読めなかったときは無い
    */
   codecs?: string;
@@ -617,7 +617,7 @@ function formatText(
  * **何を再生しようとしたか** (幕に添える 1 行の前半)。形式の名前 (`formatText`) と中身の codecs。報告の画面写真だけで、
  * どの形式で止まったかを読み分けられるようにする。
  *
- * - `file` … `H.264 のファイル (avc1.640028,opus)`
+ * - `file` … `H.264 のファイル (avc1.640028,mp4a.40.2)`
  * - `stream` … `H.264 の詰め替え (video/mp4; codecs="…")`
  * - `raw` … `MPEG-2 (元の TS)`
  */
@@ -650,7 +650,7 @@ export function offersText(info: PlaybackInfo | null): string {
     .join("、")}`;
 }
 
-/** codecs の文字列 (`av01.0.08M.08,opus`) の映像のコーデック。読めなければ null */
+/** codecs の文字列 (`av01.0.08M.08,mp4a.40.2`) の映像のコーデック。読めなければ null */
 function videoCodecOf(type: string): LiveCodec | null {
   const head = /codecs="([^".,]*)/.exec(type)?.[1]?.toLowerCase();
   if (head === "av01") return "av1";

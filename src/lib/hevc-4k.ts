@@ -108,7 +108,7 @@ export async function broadcastHevcPlayable(
 
 /**
  * **エンコード済みの 4K の録画の映像の codec** (`encoder.ts`。放送と同じ 2160p・10 ビット・HLG)。`codecs` は
- * `playback` の `offers` のもの (`hvc1.2.4.L153.90,opus`)。H.265 は Main 10、AV1 は 10 ビットで、どちらも Level 5 以上
+ * `playback` の `offers` のもの (`hvc1.2.4.L153.90,mp4a.40.2`)。H.265 は Main 10、AV1 は 10 ビットで、どちらも Level 5 以上
  * (AV1 の 12)。ほかは null
  */
 export function uhdCodec(codecs: string): string | null {

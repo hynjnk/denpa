@@ -590,6 +590,7 @@ async function sweepLeftovers(): Promise<{
     for (const path of videos) {
       // 動画は消さない。手で置いたものかもしれないので、数えるだけ。
       // エンコードの途中で作る復号した TS (`<入力>.decoded.m2ts`) と、4K の録画を詰め替えた MP4 (`<入力>.remux.mp4`) を数に入れないよう、書きたては飛ばす
+      // デュアルモノの音声を分けた TS (`<入力>.dual-mono.audio`)、AAC LATM を写した TS (`<入力>.latm.audio`・`<入力>.latm-2.audio`)、普通の AAC を写した TS (`<入力>.aac.audio`・`<入力>.aac-2.audio`) は動画の拡張子ではないので、ここには入らない
       if (!known.has(path) && !(await settling(path, at))) strays++;
     }
     for (const path of files) {

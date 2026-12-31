@@ -1520,6 +1520,22 @@ describe("UNC の前の保存先", () => {
   });
 });
 
+describe("写さない作業ファイル", () => {
+  test("デュアルモノの音声を分けた TS・AAC LATM を写した TS・普通の AAC を写した TS は写さない", () => {
+    expect(move.skipped("番組.m2ts.dual-mono.audio")).toBe(true);
+    expect(move.skipped("番組/番組.m2ts.dual-mono.audio")).toBe(true);
+    expect(move.skipped("番組.m2ts.latm.audio")).toBe(true);
+    expect(move.skipped("番組/番組.m2ts.latm.audio")).toBe(true);
+    expect(move.skipped("番組.m2ts.latm-2.audio")).toBe(true);
+    expect(move.skipped("番組/番組.m2ts.latm-12.audio")).toBe(true);
+    expect(move.skipped("番組.m2ts.aac.audio")).toBe(true);
+    expect(move.skipped("番組/番組.m2ts.aac.audio")).toBe(true);
+    expect(move.skipped("番組.m2ts.aac-2.audio")).toBe(true);
+    expect(move.skipped("番組/番組.m2ts.aac-12.audio")).toBe(true);
+    expect(move.skipped("番組.m2ts")).toBe(false);
+  });
+});
+
 /** テレビのアプリは HTTP で観る。画面の WebSocket だけを見ると、観ている最中に再起動する (docs/library.md「移すとき」) */
 describe("待っているもの (waitingFor)", () => {
   test("HTTP のライブ・追っかけも、応答を閉じるまで待つ", async () => {

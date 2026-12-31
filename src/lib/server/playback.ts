@@ -738,7 +738,7 @@ export function copyArgs(
     "-c:v",
     "copy",
     ...(codec === "hevc" ? ["-tag:v", "hvc1"] : []),
-    // モノラル (デュアルモノを分けたもの) も両耳へ。エンコード方法はライブと同じ (`live.audioArgs`)
+    // モノラルの音声も両耳へ。エンコード方法はライブと同じ (`live.audioArgs`)
     ...audioArgs(codec === "av1" ? "av1" : "h264"),
     "-avoid_negative_ts",
     "make_non_negative",

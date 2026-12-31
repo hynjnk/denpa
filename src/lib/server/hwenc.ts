@@ -256,7 +256,7 @@ function wayOf(device: HwDevice, kind: HwKind, codec: HwCodec): HwWay {
  *
  * **`-global_quality` は `:v` を付けて映像にだけ効かせる。** 付けないとどのストリームにも効き、音のエンコーダが
  * 画質での指定として受け取る。libopus は「画質での指定はできない」で開けずに失敗し、aac は VBR に切り替わる
- * (GPU を挿してエンコードし始めたら、AV1 + Opus の録画とライブが通らなかった)
+ * (GPU を挿してエンコードし始めたら、ライブの AV1 + Opus が通らなかった)
  *
  * ## 録画は遅くても小さく (`VAAPI_SLOW`)
  *

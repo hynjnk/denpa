@@ -129,12 +129,16 @@ export function chapterMetadata(cm: Range[], duration: number): string {
   return `${lines.join("\n")}\n`;
 }
 
-/** チャプターを書き足すときに一緒に足す音声 (`late-audio.ts`) */
+/** チャプターを書き足すときに一緒に足す音声 (`late-audio-copy.ts`) */
 export interface ExtraAudio {
-  /** 音声だけの mkv (`late-audio.lateAudioArgs` で書いたもの) */
+  /** 音声だけの TS (`late-audio-copy.copyLateAudio` で書いたもの)。入力の ffmpeg が中身から種類を判別する */
   path: string;
+  /** その入力にある音声の何本目か。省略すると入力の音声を全部写す (1 本のトラックのときと同じ) */
+  stream?: number;
   /** トラックの名前。空なら付けない */
   title: string;
+  /** 言語のメタデータ (`jpn` / `und`)。省略したら付けない */
+  language?: string;
 }
 
 /**
@@ -154,8 +158,15 @@ export function chapterArgs(
   },
 ): string[] {
   const { tracks } = extra;
-  // 足す音声の入力の番号。チャプターのファイルがあればその次
+  // 足す音声の入力の番号。チャプターのファイルがあればその次。同じファイルは 1 回だけ開く
   const first = chapters === null ? 1 : 2;
+  const paths: string[] = [];
+  const inputs = tracks.map((track) => {
+    const at = paths.indexOf(track.path);
+    if (at !== -1) return first + at;
+    paths.push(track.path);
+    return first + paths.length - 1;
+  });
   return [
     config.ffmpeg,
     "-y",
@@ -164,7 +175,7 @@ export function chapterArgs(
     ...(tracks.length === 0 ? [] : ["-copyts"]),
     ...recordingInput(input),
     ...(chapters === null ? [] : ["-i", chapters]),
-    ...tracks.flatMap((track) => ["-i", track.path]),
+    ...paths.flatMap((path) => ["-i", path]),
     ...(tracks.length === 0
       ? ["-map", "0"]
       : [
@@ -172,17 +183,29 @@ export function chapterArgs(
           "0:v?",
           "-map",
           "0:a?",
-          ...tracks.flatMap((_, i) => ["-map", `${first + i}:a`]),
+          ...tracks.flatMap((track, i) => [
+            "-map",
+            `${inputs[i]}:a${track.stream === undefined ? "" : `:${track.stream}`}`,
+          ]),
           "-map",
           "0:s?",
         ]),
     "-map_chapters",
     chapters === null ? "-1" : "1",
-    ...tracks.flatMap((track, i) =>
-      track.title === ""
-        ? []
-        : [`-metadata:s:a:${extra.audios + i}`, `title=${track.title}`],
-    ),
+    ...tracks.flatMap((track, i) => {
+      const metadata: string[] = [];
+      if (track.title !== "")
+        metadata.push(
+          `-metadata:s:a:${extra.audios + i}`,
+          `title=${track.title}`,
+        );
+      if (track.language !== undefined && track.language !== "")
+        metadata.push(
+          `-metadata:s:a:${extra.audios + i}`,
+          `language=${track.language}`,
+        );
+      return metadata;
+    }),
     "-c",
     "copy",
     "-f",
@@ -355,6 +378,60 @@ export async function probeLiveAudio(
         "a",
         "-show_entries",
         "stream=channels,id",
+        "-of",
+        "json",
+      ]),
+    );
+  } catch (error) {
+    console.warn(
+      `[encode] 先頭の探りで音声を読めませんでした。中身の無い音声を外さず、全部の音声でエンコードします: ${error}`,
+    );
+    return [];
+  }
+}
+
+/** エンコードの準備に使う音声 1 本 (`LiveAudio` にコーデック名を足す) */
+export interface EncodeAudio extends LiveAudio {
+  /** 音声のコーデック名 (`codec_name`。`aac` など)。ffprobe が出さなければ null */
+  codec: string | null;
+}
+
+/**
+ * ffprobe の JSON から、エンコードの準備に使う音声を読み取る。`liveAudio` と同じく中身のある音声だけを返し、
+ * コーデック名 (`codec_name`) も読む。再生で使う `liveAudio` とは別に、エンコードの準備だけで使う
+ */
+export function encodeAudio(json: string): EncodeAudio[] {
+  const parsed = JSON.parse(json) as {
+    streams?: { channels?: number; id?: string; codec_name?: string }[];
+  };
+  return (parsed.streams ?? []).flatMap((stream, index) => {
+    if ((stream.channels ?? 0) <= 0) return [];
+    const pid = stream.id === undefined ? NaN : Number(stream.id);
+    const codec =
+      typeof stream.codec_name === "string" && stream.codec_name !== ""
+        ? stream.codec_name
+        : null;
+    return [{ index, pid: Number.isInteger(pid) ? pid : null, codec }];
+  });
+}
+
+/**
+ * **エンコードの準備に使う音声の探り。** `probeLiveAudio` と同じく先頭の探りで中身のある音声を返し、
+ * デュアルモノや AAC LATM の写し方を選ぶためにコーデック名も読む (`stream=channels,id,codec_name`)。
+ * 再生の音声 (`probeLiveAudio`) はコーデック名を読まない
+ */
+export async function probeEncodeAudio(
+  input: string,
+  lead = 0,
+): Promise<EncodeAudio[]> {
+  try {
+    return encodeAudio(
+      await probe(input, [
+        ...tsProbe(lead),
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=channels,id,codec_name",
         "-of",
         "json",
       ]),

@@ -50,7 +50,7 @@ export const LIVE_CODECS: { id: LiveCodec; label: string }[] = [
  *   (`server/live.ts` の `HEV1` と `mp4/hvc1.ts`。Safari は `hev1` を受け取らない)
  * - `Opus` … MP4 での Opus の名前 (中の箱の名前と同じく大文字の O)。Safari は小文字の `opus` を断る。
  *   **Chromium は `Opus` を受け取ると答えても、流すと断ることがある** (Android の Chrome 133。`mseType` で小文字に替える)。
- *   入れ物が WebM なら小文字が正しいので、エンコード済みのファイルは `opus` のまま
+ *   入れ物が Matroska・WebM なら小文字が正しいので、Opus が入ったファイルは `opus` のまま
  * - `audio` … 音声だけ (AAC)。回線に合わせて下げる最後の手 (`TuneCommand.codec`)
  *
  * **音声も組で決まる** (`server/live.ts` の `audioArgs`)。AV1 は Opus、H.264・H.265 は AAC

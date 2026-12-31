@@ -161,8 +161,13 @@ export function skipped(rel: string): boolean {
   // エンコードの作業ファイル (`files.WORKING` と同じ。書いている途中のものをコピーすると、大きさが合わずに周が止まる)
   if (/\.(?:encoding(?:\.audio-\d+-\d+\.mka)?|post|chapters\.txt)$/i.test(name))
     return true;
-  // 再エンコードの一時ファイル (`encoder.scratchPath`)
-  if (/\.(?:decoded\.m2ts|remux\.mp4)$/i.test(name)) return true;
+  // エンコードの作業ファイル (`encoder.scratchPath`)
+  if (
+    /\.(?:decoded\.m2ts|remux\.mp4|dual-mono\.audio|latm(?:-\d+)?\.audio|aac(?:-\d+)?\.audio)$/i.test(
+      name,
+    )
+  )
+    return true;
   const parts = rel.split("/");
   return parts[0] === "clips" && parts[1] === ".work";
 }

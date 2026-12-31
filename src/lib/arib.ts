@@ -391,7 +391,7 @@ export function onPmt(
 
 /**
  * 音声の構成 (`component_type`) から、出すチャンネル数。モノラル 1・ステレオ 2・5.1ch 6。
- * ほかの構成とデュアルモノは undefined (ffmpeg に任せる。デュアルモノは左右に割る)
+ * ほかの構成とデュアルモノは undefined (決まったチャンネル数にしない)
  */
 export function audioChannels(componentType: number): number | undefined {
   return AUDIO_CHANNELS[componentType];
