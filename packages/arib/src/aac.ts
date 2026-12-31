@@ -1230,3 +1230,107 @@ export function splitAdtsBlocks(frame: Uint8Array): AdtsBlockSplitResult {
     return { kind: "corrupt", reason: errorText(error, "corrupt") };
   }
 }
+
+/** 1 つの ADTS フレームの 1 ブロックを、モノラル/ステレオのトラックに使うフレームへ分けた結果 */
+export type DualMonoMonoBlock =
+  | { kind: "split"; main: Uint8Array; sub: Uint8Array }
+  | { kind: "stereo"; frame: Uint8Array }
+  | { kind: "mono"; frame: Uint8Array };
+
+/** 1 つの ADTS フレームを、モノラル/ステレオのトラックに使うフレームへ分けた結果 */
+export type DualMonoMonoFramesResult =
+  | { kind: "split"; main: Uint8Array[]; sub: Uint8Array[] }
+  | { kind: "stereo"; frames: Uint8Array[] }
+  | { kind: "mono"; frames: Uint8Array[] }
+  | { kind: "blocks"; blocks: DualMonoMonoBlock[] }
+  | { kind: "unsupported"; reason: string }
+  | { kind: "corrupt"; reason: string };
+
+/**
+ * **1 つの ADTS フレームを、デュアルモノの 2 本のモノラルトラックに使う形へ分ける。**
+ * `channel_configuration = 0` のフレームは `raw_data_block` ごとに分ける。2 つの `SCE` は
+ * 左右のモノラル ADTS フレーム (`split`、CRC 無しの 7 バイトヘッダ)、`CPE` はステレオのまま
+ * (`stereo`)、1 つの `SCE` はモノラル (`mono`) にし、ブロックごとにレイアウトが混ざるときは
+ * `blocks` で順に返す。`channel_configuration = 1` は `mono`、`2` は `stereo` として
+ * 1 ブロックずつに分ける。分けられないレイアウトは `unsupported`、壊れたフレームは `corrupt` を返す
+ */
+export function splitDualMonoAdtsMonoFrames(
+  frame: Uint8Array,
+): DualMonoMonoFramesResult {
+  try {
+    const header = parseAdtsHeader(frame);
+    if (header === null) throw new AacError("header");
+    if (header.frameLength !== frame.length) throw new AacError("frame length");
+    if (header.profile !== 1) throw new AacUnsupported("profile");
+    const tables = SWB_BY_INDEX[header.samplingFrequencyIndex];
+    if (tables === undefined) throw new AacUnsupported("sampling frequency");
+    if (header.channelConfiguration === 1) {
+      if (header.protectionAbsent && header.rawDataBlocks === 1) {
+        walkFrameBlocks(frame, header, tables, () => {});
+        return { kind: "mono", frames: [frame.slice()] };
+      }
+      const frames: Uint8Array[] = [];
+      walkFrameBlocks(frame, header, tables, (_block, raw) => {
+        frames.push(monoAdtsFrame(header, raw, 1));
+      });
+      return { kind: "mono", frames };
+    }
+    if (header.channelConfiguration === 2) {
+      const result = splitAdtsBlocks(frame);
+      if (result.kind !== "split") return result;
+      return { kind: "stereo", frames: result.frames };
+    }
+    if (header.channelConfiguration !== 0)
+      throw new AacUnsupported("channel configuration");
+    const blocks: DualMonoMonoBlock[] = [];
+    walkFrameBlocks(frame, header, tables, (block) => {
+      const outcome = classifyRawBlock(block, false, false);
+      if (outcome.kind === "split") {
+        blocks.push({
+          kind: "split",
+          main: monoAdtsFrame(header, monoRawBlock(frame, outcome.main), 1),
+          sub: monoAdtsFrame(header, monoRawBlock(frame, outcome.sub), 1),
+        });
+        return;
+      }
+      if (outcome.kind !== "stereo") throw new AacUnsupported(outcome.detail);
+      const repacked = repackParsedBlock(frame, block);
+      if (repacked.channelConfiguration === 2)
+        blocks.push({
+          kind: "stereo",
+          frame: stereoAdtsFrame(header, repacked.raw, 1),
+        });
+      else if (repacked.channelConfiguration === 1)
+        blocks.push({
+          kind: "mono",
+          frame: monoAdtsFrame(header, repacked.raw, 1),
+        });
+      else throw new AacUnsupported("layout");
+    });
+    if (blocks.length === 0) throw new AacUnsupported("layout");
+    if (blocks.every((block) => block.kind === "split")) {
+      const splits = blocks as Extract<DualMonoMonoBlock, { kind: "split" }>[];
+      return {
+        kind: "split",
+        main: splits.map((block) => block.main),
+        sub: splits.map((block) => block.sub),
+      };
+    }
+    if (blocks.every((block) => block.kind === "stereo")) {
+      const stereos = blocks as Extract<
+        DualMonoMonoBlock,
+        { kind: "stereo" }
+      >[];
+      return { kind: "stereo", frames: stereos.map((block) => block.frame) };
+    }
+    if (blocks.every((block) => block.kind === "mono")) {
+      const monos = blocks as Extract<DualMonoMonoBlock, { kind: "mono" }>[];
+      return { kind: "mono", frames: monos.map((block) => block.frame) };
+    }
+    return { kind: "blocks", blocks };
+  } catch (error) {
+    if (error instanceof AacUnsupported)
+      return { kind: "unsupported", reason: errorText(error, "unsupported") };
+    return { kind: "corrupt", reason: errorText(error, "corrupt") };
+  }
+}

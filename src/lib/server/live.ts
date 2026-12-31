@@ -1135,7 +1135,7 @@ function newSoftware(codec: StreamCodec, rung: Rung): boolean {
 /**
  * 音声のエンコード方式。**AV1 と組むときは Opus。**
  *
- * 設計 (stream.md#前提) が狙っていた組み合わせ。録画は音声を写すだけで再エンコードしないが、
+ * 設計 (stream.md#前提) が狙っていた組み合わせ。録画は通常の音声を写すだけで再エンコードしないが、
  * ライブの AV1 には Opus (`-b:a 256k`) を使う。同じ音質なら AAC より小さく、
  * ブラウザは MSE で受け取れる (Chromium で `av01…,Opus` を確かめ済み。codecs の書き方は `codecsFor`)。
  *

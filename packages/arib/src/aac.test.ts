@@ -5,11 +5,13 @@ import {
   repackRawDataBlockAsStereo,
   splitAdtsBlocks,
   splitDualMonoAdtsDetailed,
+  splitDualMonoAdtsMonoFrames,
   splitRawDataBlock,
 } from "./aac.js";
 import {
   DUAL_ADTS as DUAL,
   MAIN_ADTS as MAIN,
+  msCpeAdts,
   msCpeRaw,
   SUB_ADTS as SUB,
   splitAdtsFrames as frames,
@@ -485,6 +487,323 @@ describe("ADTS フレームの 1 ブロック分割", () => {
     expect(splitAdtsBlocks(new Uint8Array(7))).toMatchObject({
       kind: "corrupt",
     });
+  });
+});
+
+describe("デュアルモノを 2 本のモノラル ADTS に分ける", () => {
+  test("config0 の 2 つの SCE を 1 ブロックずつ左右のモノラル ADTS にする", () => {
+    for (let i = 0; i < dual.length; i++) {
+      const got = splitDualMonoAdtsMonoFrames(dual[i]!);
+      expect(got).toEqual({ kind: "split", main: [main[i]!], sub: [sub[i]!] });
+      if (got.kind !== "split") continue;
+      for (const out of [...got.main, ...got.sub])
+        expect(parseAdtsHeader(out)).toMatchObject({
+          id: 0,
+          profile: 1,
+          samplingFrequencyIndex: 3,
+          channelConfiguration: 1,
+          protectionAbsent: true,
+          headerLength: 7,
+          rawDataBlocks: 1,
+        });
+    }
+    const mpeg2 = dual[0]!.slice();
+    mpeg2[1] = mpeg2[1]! | 0x08;
+    const got = splitDualMonoAdtsMonoFrames(mpeg2);
+    expect(got).toMatchObject({ kind: "split" });
+    if (got.kind !== "split") return;
+    for (const out of [...got.main, ...got.sub])
+      expect(parseAdtsHeader(out)!.id).toBe(1);
+  });
+
+  test("複数ブロック・CRC 付きの config0 を 1 ブロックずつモノラルに分ける", () => {
+    const dualBlock = () =>
+      rawBlock((bits) => {
+        putSilentSce(bits, 0);
+        putSilentSce(bits, 1);
+        bits.put(7, 3);
+      });
+    const monoBlock = (tag: number) =>
+      rawBlock((bits) => {
+        putSilentSce(bits, tag);
+        bits.put(7, 3);
+      });
+    for (const blocks of [1, 2, 4]) {
+      for (const protectionAbsent of [true, false]) {
+        const rawBlocks = Array.from({ length: blocks }, () => dualBlock());
+        const frame = multiFrame(rawBlocks, {
+          channelConfiguration: 0,
+          protectionAbsent,
+        });
+        const got = splitDualMonoAdtsMonoFrames(frame);
+        expect(got, `${blocks} ${protectionAbsent}`).toMatchObject({
+          kind: "split",
+        });
+        if (got.kind !== "split") continue;
+        expect(got.main).toHaveLength(blocks);
+        expect(got.sub).toHaveLength(blocks);
+        for (let i = 0; i < blocks; i++) {
+          for (const [out, raw] of [
+            [got.main[i]!, monoBlock(0)],
+            [got.sub[i]!, monoBlock(1)],
+          ] as const) {
+            const header = parseAdtsHeader(out)!;
+            expect(header).toMatchObject({
+              profile: 1,
+              samplingFrequencyIndex: 3,
+              channelConfiguration: 1,
+              protectionAbsent: true,
+              headerLength: 7,
+              rawDataBlocks: 1,
+              frameLength: out.length,
+            });
+            expect(out.subarray(7)).toEqual(raw);
+          }
+        }
+      }
+    }
+  });
+
+  test("config0 の CPE はステレオのまま 1 ブロックずつに組み直す", () => {
+    const frame = msCpeAdts();
+    const got = splitDualMonoAdtsMonoFrames(frame);
+    expect(got).toMatchObject({ kind: "stereo" });
+    if (got.kind !== "stereo") return;
+    expect(got.frames).toHaveLength(1);
+    expect(parseAdtsHeader(got.frames[0]!)).toMatchObject({
+      channelConfiguration: 2,
+      protectionAbsent: true,
+      headerLength: 7,
+      rawDataBlocks: 1,
+    });
+    expect(got.frames[0]!.subarray(7)).toEqual(stripAdts(msCpeAdts()));
+  });
+
+  test("config0 の 1 つの SCE はモノラルとして返す", () => {
+    const monoRaw = rawBlock((bits) => {
+      putSilentSce(bits, 2);
+      bits.put(7, 3);
+    });
+    const frame = multiFrame([monoRaw], { channelConfiguration: 0 });
+    const got = splitDualMonoAdtsMonoFrames(frame);
+    expect(got).toMatchObject({ kind: "mono" });
+    if (got.kind !== "mono") return;
+    expect(got.frames).toHaveLength(1);
+    expect(parseAdtsHeader(got.frames[0]!)).toMatchObject({
+      channelConfiguration: 1,
+      protectionAbsent: true,
+      rawDataBlocks: 1,
+    });
+    expect(got.frames[0]!.subarray(7)).toEqual(monoRaw);
+  });
+
+  test("config0 の複数ブロックに SCE と CPE が混ざってもブロックごとに分ける", () => {
+    const dualBlock = rawBlock((bits) => {
+      putSilentSce(bits, 0);
+      putSilentSce(bits, 1);
+      bits.put(7, 3);
+    });
+    const cpeBlock = msCpeRaw();
+    const monoBlock = rawBlock((bits) => {
+      putSilentSce(bits, 2);
+      bits.put(7, 3);
+    });
+    const frame = multiFrame([dualBlock, cpeBlock, monoBlock], {
+      channelConfiguration: 0,
+    });
+    const got = splitDualMonoAdtsMonoFrames(frame);
+    expect(got.kind).toBe("blocks");
+    if (got.kind !== "blocks") return;
+    expect(got.blocks).toHaveLength(3);
+    const split = got.blocks[0]!;
+    expect(split.kind).toBe("split");
+    if (split.kind === "split") {
+      expect(split.main.subarray(7)).toEqual(
+        rawBlock((bits) => {
+          putSilentSce(bits, 0);
+          bits.put(7, 3);
+        }),
+      );
+      expect(split.sub.subarray(7)).toEqual(
+        rawBlock((bits) => {
+          putSilentSce(bits, 1);
+          bits.put(7, 3);
+        }),
+      );
+      for (const out of [split.main, split.sub])
+        expect(parseAdtsHeader(out)).toMatchObject({
+          channelConfiguration: 1,
+          rawDataBlocks: 1,
+        });
+    }
+    const stereo = got.blocks[1]!;
+    expect(stereo.kind).toBe("stereo");
+    if (stereo.kind === "stereo") {
+      expect(parseAdtsHeader(stereo.frame)).toMatchObject({
+        channelConfiguration: 2,
+        rawDataBlocks: 1,
+      });
+      expect(stereo.frame.subarray(7)).toEqual(cpeBlock);
+    }
+    const mono = got.blocks[2]!;
+    expect(mono.kind).toBe("mono");
+    if (mono.kind === "mono") {
+      expect(parseAdtsHeader(mono.frame)).toMatchObject({
+        channelConfiguration: 1,
+        rawDataBlocks: 1,
+      });
+      expect(mono.frame.subarray(7)).toEqual(monoBlock);
+    }
+  });
+
+  test("config2 のステレオは 1 ブロックずつに組み直す", () => {
+    const input = silentAac();
+    const single = splitDualMonoAdtsMonoFrames(input);
+    expect(single).toEqual({ kind: "stereo", frames: [input] });
+    const payload = stripAdts(input);
+    const crcMulti = multiFrame([payload, payload, payload], {
+      channelConfiguration: 2,
+      protectionAbsent: false,
+    });
+    const got = splitDualMonoAdtsMonoFrames(crcMulti);
+    expect(got).toMatchObject({ kind: "stereo" });
+    if (got.kind !== "stereo") return;
+    expect(got.frames).toHaveLength(3);
+    for (const out of got.frames) {
+      expect(parseAdtsHeader(out)).toMatchObject({
+        channelConfiguration: 2,
+        protectionAbsent: true,
+        headerLength: 7,
+        rawDataBlocks: 1,
+      });
+      expect(out.subarray(7)).toEqual(payload);
+    }
+  });
+
+  test("config1 のモノラルは 1 ブロックずつモノラルとして返す", () => {
+    const monoRaw = rawBlock((bits) => {
+      putSilentSce(bits, 0);
+      bits.put(7, 3);
+    });
+    const single = adtsFrame(monoRaw, 1, 3);
+    expect(splitDualMonoAdtsMonoFrames(single)).toEqual({
+      kind: "mono",
+      frames: [single],
+    });
+    for (const protectionAbsent of [true, false]) {
+      const crcMulti = multiFrame([monoRaw, monoRaw], {
+        channelConfiguration: 1,
+        protectionAbsent,
+      });
+      const got = splitDualMonoAdtsMonoFrames(crcMulti);
+      expect(got).toMatchObject({ kind: "mono" });
+      if (got.kind !== "mono") continue;
+      expect(got.frames).toHaveLength(2);
+      for (const out of got.frames) {
+        expect(parseAdtsHeader(out)).toMatchObject({
+          channelConfiguration: 1,
+          protectionAbsent: true,
+          headerLength: 7,
+          rawDataBlocks: 1,
+        });
+        expect(out.subarray(7)).toEqual(monoRaw);
+      }
+    }
+    const broken = adtsFrame(Uint8Array.from([0xff, 0x00]), 1, 3);
+    expect(splitDualMonoAdtsMonoFrames(broken)).toMatchObject({
+      kind: "corrupt",
+    });
+  });
+
+  test("SCE ごとに SBR の FIL が付いた config0 は SBR ごと 2 本に分ける", () => {
+    const mainBlock = rawBlock((bits) => {
+      putBandsSce(bits, 2, { tag: 0 });
+      putFil(bits, 13, 4, 0b1010);
+      bits.put(7, 3);
+    });
+    const subBlock = rawBlock((bits) => {
+      putBandsSce(bits, 2, { tag: 1 });
+      putFil(bits, 14, 4, 0b0101);
+      bits.put(7, 3);
+    });
+    const frame = multiFrame(
+      [
+        rawBlock((bits) => {
+          putBandsSce(bits, 2, { tag: 0 });
+          putFil(bits, 13, 4, 0b1010);
+          putBandsSce(bits, 2, { tag: 1 });
+          putFil(bits, 14, 4, 0b0101);
+          bits.put(7, 3);
+        }),
+      ],
+      { channelConfiguration: 0 },
+    );
+    expect(splitDualMonoAdtsMonoFrames(frame)).toEqual({
+      kind: "split",
+      main: [adtsFrame(mainBlock, 1, 3)],
+      sub: [adtsFrame(subBlock, 1, 3)],
+    });
+  });
+
+  test("SBR の置き方が不正な config0 は unsupported", () => {
+    const before = multiFrame(
+      [
+        rawBlock((bits) => {
+          putFil(bits, 13, 4, 0b1010);
+          putSilentSce(bits, 0);
+          putSilentSce(bits, 1);
+          bits.put(7, 3);
+        }),
+      ],
+      { channelConfiguration: 0 },
+    );
+    expect(splitDualMonoAdtsMonoFrames(before)).toMatchObject({
+      kind: "unsupported",
+    });
+    const duplicate = multiFrame(
+      [
+        rawBlock((bits) => {
+          putSilentSce(bits, 0);
+          putFil(bits, 13, 4, 0b1010);
+          putFil(bits, 14, 4, 0b0101);
+          putSilentSce(bits, 1);
+          bits.put(7, 3);
+        }),
+      ],
+      { channelConfiguration: 0 },
+    );
+    expect(splitDualMonoAdtsMonoFrames(duplicate)).toMatchObject({
+      kind: "unsupported",
+    });
+  });
+
+  test("対応しない設定と壊れたフレームは unsupported か corrupt", () => {
+    const badChannel = adtsFrame(stripAdts(silentAac()), 3, 3);
+    expect(splitDualMonoAdtsMonoFrames(badChannel)).toMatchObject({
+      kind: "unsupported",
+    });
+    const mainProfile = dual[0]!.slice();
+    mainProfile[2] = mainProfile[2]! & 0x3f;
+    expect(splitDualMonoAdtsMonoFrames(mainProfile)).toMatchObject({
+      kind: "unsupported",
+    });
+    const threeSce = multiFrame(
+      [
+        rawBlock((bits) => {
+          putSilentSce(bits, 0);
+          putSilentSce(bits, 1);
+          putSilentSce(bits, 2);
+          bits.put(7, 3);
+        }),
+      ],
+      { channelConfiguration: 0 },
+    );
+    expect(splitDualMonoAdtsMonoFrames(threeSce)).toMatchObject({
+      kind: "unsupported",
+    });
+    expect(
+      splitDualMonoAdtsMonoFrames(dual[0]!.slice(0, dual[0]!.length - 1)),
+    ).toMatchObject({ kind: "corrupt" });
   });
 });
 

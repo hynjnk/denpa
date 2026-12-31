@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { concatBytes } from "@danything/arib/bytes";
+import {
+  DUAL_ADTS as DUAL,
+  splitAdtsFrames,
+} from "@danything/arib/audio-test-fixtures";
 import { WRAP } from "@danything/arib/pes";
 import { PACKET, packetPid, PID_PAT } from "@danything/arib/psi";
 import { packetize, patSection, programMap } from "@danything/arib/synth";
@@ -16,17 +20,16 @@ import {
   silentAac,
 } from "@danything/arib/synth-av";
 
-import { chapterArgs, probeLiveAudio, probeVideo } from "./cm";
 import { config } from "./config";
-import { buildArgs } from "./encoder";
 import {
   AUDIO_MIN_PES,
   type AudioEs,
-  encodeLateAudio,
   findLateAudio,
+  type LateAudio,
   lateAudio,
-  lateAudioArgs,
   lateOffset,
+  prepareLateAudio,
+  type PreparedLateAudio,
   scanAudioEs,
   sinceStart,
   usableAudio,
@@ -42,6 +45,7 @@ const BASE = 10 * 90_000;
 
 const dir = mkdtempSync(join(tmpdir(), "denpa-late-audio-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
+let files = 0;
 
 /**
  * **途中から副音声が始まる録画** (偽の TS)。映像 (MPEG-2) と主音声 (AAC) は先頭から、副音声は `subFrom` 秒から。
@@ -308,33 +312,6 @@ describe("足すときのずらし幅", () => {
   });
 });
 
-describe("途中から現れる音声をエンコードする引数", () => {
-  test("現れる手前の PAT から読み、PID で名指しし、本編の 0 秒から無音で埋める", () => {
-    const args = lateAudioArgs(
-      "/in.m2ts",
-      es({ resume: 188 * 40 }),
-      "/a.mka",
-      -10.5,
-      2,
-    );
-    const decode = args.decode.join(" ");
-    const encode = args.encode.join(" ");
-    expect(decode).toContain(
-      "-copyts -itsoffset 3589.500000 -skip_initial_bytes 7520",
-    );
-    expect(decode).toContain(`-map 0:i:${SUB_PID}`);
-    // 途中で構成が変わっても無音を入れ直さないよう、形式をそろえてから埋める
-    expect(decode).toContain("-ar 48000 -ac 2 -c:a pcm_s16le");
-    expect(decode).not.toContain("aresample");
-    // Matroska は負の時刻を書けないので、足しておいた 1 時間をここで引く
-    expect(encode).toContain("-copyts -itsoffset -3600 -f matroska -i pipe:0");
-    expect(encode).toContain("-af aresample=async=1:first_pts=0");
-    // イメージの ffmpeg に組んでいないフィルタは使わない (Dockerfile の --enable-filter)
-    expect(`${decode} ${encode}`).not.toContain("asetpts");
-    expect(encode).toContain("-c:a libopus -b:a 256k");
-  });
-});
-
 describe("途中から現れる音声を探す", () => {
   const audios = [
     { componentType: 3, componentTag: 0x10, text: "主音声" },
@@ -357,6 +334,28 @@ describe("途中から現れる音声を探す", () => {
     expect(found.map((f) => [f.es.pid, f.title, f.channels])).toEqual([
       [SUB_PID, "副音声", 6],
     ]);
+  });
+
+  test("デュアルモノの音声は主音声と副音声の 2 本の名前になり、dualMono を立てる", async () => {
+    const found = findLateAudio(await scanAudioEs(path), {
+      ...options,
+      live: [{ index: 0, pid: MAIN_PID }],
+      audios: [
+        { componentType: 3, componentTag: 0x10, text: "主音声" },
+        {
+          componentType: 2,
+          componentTag: 0x11,
+          langs: ["jpn", "eng"],
+        },
+      ],
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({
+      title: "音声 2 主音声 (日本語)",
+      dualMono: true,
+      dualTitles: ["音声 2 主音声 (日本語)", "音声 2 副音声 (英語)"],
+      channels: undefined,
+    });
   });
 
   test("先頭の探りで PID が読めなければ探さない", async () => {
@@ -390,146 +389,116 @@ describe("途中から現れる音声を探す", () => {
   });
 });
 
-/** ffprobe で 1 本のストリームのパケットの時刻 (秒) を並べる */
-function packetTimes(ffprobe: string, file: string, stream: string): number[] {
-  const out = Bun.spawnSync([
-    ffprobe,
-    "-v",
-    "error",
-    "-select_streams",
-    stream,
-    "-show_entries",
-    "packet=pts_time",
-    "-of",
-    "csv=p=0",
-    file,
-  ]);
-  return out.stdout
-    .toString()
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => Number(line.trim().replace(/,$/, "")))
-    .filter((t) => Number.isFinite(t));
+/** 音声 1 本だけの TS (途中から現れる音声を写す試験用) */
+function lateSource(data: Uint8Array, t0: number): string {
+  const path = join(dir, `late-source-${files++}.ts`);
+  const sent = packetizePes(SUB_PID, pes(0xc0, t0, data), 0);
+  const parts = [
+    packetize(PID_PAT, patSection([[SERVICE, PMT_PID]])),
+    packetize(PMT_PID, programMap(SERVICE, 0x1fff, [[0x0f, SUB_PID]])),
+    sent.packets,
+  ];
+  writeFileSync(path, concatBytes(parts));
+  return path;
 }
 
-/**
- * 本物の ffmpeg で、途中から副音声が始まる録画をエンコードする。本編は先頭の探りで見えた主音声だけでエンコードし
- * (`buildArgs`)、副音声は `encodeLateAudio` で音声だけにして、チャプターを書き足すときに足す (`chapterArgs`)。
- * 入っていない所 (CI の単体) では飛ばす
- */
-const ffmpeg = Bun.which("ffmpeg");
-const ffprobe = Bun.which("ffprobe");
-test.skipIf(ffmpeg === null || ffprobe === null)(
-  "本物の ffmpeg: 途中から始まる副音声を 2 本目の音声として残し、本編の 0 秒から終わりまでに収める",
-  async () => {
-    const saved = { ffmpeg: config.ffmpeg, ffprobe: config.ffprobe };
-    config.ffmpeg = ffmpeg!;
-    config.ffprobe = ffprobe!;
+async function prepareLateFrom(
+  source: string,
+  dualMono: boolean,
+  title = "音声 2 主音声 (日本語)",
+): Promise<PreparedLateAudio | null> {
+  const es = (await scanAudioEs(source)).found.find(
+    (audio) => audio.pid === SUB_PID,
+  );
+  if (es === undefined) throw new Error("対象の音声が見つからない");
+  const late: LateAudio = {
+    es,
+    title,
+    dualTitles: ["音声 2 主音声 (日本語)", "音声 2 副音声 (英語)"],
+    dualMono,
+    channels: undefined,
+  };
+  return prepareLateAudio(late, {
+    source,
+    output: `${source}.out.mka`,
+    offset: 0,
+  });
+}
+
+describe("途中から現れる音声を写して本編に足す形式にする", () => {
+  test("デュアルモノは 2 本のモノラルトラックに分け、reencodeFailed は false", async () => {
+    const frames = splitAdtsFrames(DUAL).slice(0, 2);
+    const source = lateSource(concatBytes(frames), BASE);
+    const prepared = await prepareLateFrom(source, true);
+    expect(prepared).toEqual({
+      path: `${source}.out.mka`,
+      reencodeFailed: false,
+      replacedAll: false,
+      tracks: [
+        {
+          path: `${source}.out.mka`,
+          stream: 0,
+          title: "音声 2 主音声 (日本語)",
+          language: "jpn",
+        },
+        {
+          path: `${source}.out.mka`,
+          stream: 1,
+          title: "音声 2 副音声 (英語)",
+          language: "und",
+        },
+      ],
+    });
+  });
+
+  test("1 本のトラックのときは stream と言語を付けない", async () => {
+    const source = lateSource(silentAac(), BASE);
+    const prepared = await prepareLateFrom(source, false, "副音声");
+    expect(prepared).toEqual({
+      path: `${source}.out.mka`,
+      reencodeFailed: false,
+      replacedAll: false,
+      tracks: [{ path: `${source}.out.mka`, title: "副音声" }],
+    });
+  });
+
+  test("ステレオ区間のモノラルへの再エンコードに失敗すると reencodeFailed を立てる", async () => {
+    const dual = splitAdtsFrames(DUAL);
+    const source = lateSource(
+      concatBytes([dual[0]!, silentAac(), dual[1]!]),
+      BASE,
+    );
+    const saved = config.ffmpeg;
+    config.ffmpeg = "/no/such/ffmpeg";
     try {
-      const source = join(dir, "late.ts");
-      writeFileSync(source, recording(24, 20));
-
-      // 先頭の探り (15 秒) には主音声しか見えない
-      const live = await probeLiveAudio(source);
-      expect(live).toEqual([{ index: 0, pid: MAIN_PID }]);
-      const measured = await probeVideo(source);
-
-      const [late, ...others] = findLateAudio(await scanAudioEs(source), {
-        live,
-        formatStart: measured.formatStart,
-        programStart: 0,
-        programEnd: 24,
-        audios: [
-          { componentType: 3, componentTag: 0x10, text: "主音声" },
-          { componentType: 3, componentTag: 0x11, text: "副音声" },
-        ],
-      });
-      expect(others).toEqual([]);
-      expect(late!.es.pid).toBe(SUB_PID);
-      const sub = join(dir, "sub.mka");
-      expect(
-        await encodeLateAudio(
-          source,
-          late!,
-          lateOffset(late!.es, measured.formatStart, 0),
-          sub,
-          new AbortController().signal,
-        ),
-      ).toBe(true);
-
-      // 本編の 0 秒より手前 (21 秒目が 0 秒) から始まる音声は、手前を捨てる。後ろへずれると終わりが 3 秒を過ぎる
-      const early = join(dir, "early.mka");
-      expect(
-        await encodeLateAudio(
-          source,
-          late!,
-          lateOffset(late!.es, measured.formatStart, 21),
-          early,
-          new AbortController().signal,
-        ),
-      ).toBe(true);
-      expect(
-        Math.abs(packetTimes(ffprobe!, early, "a:0").at(-1)! - 3),
-      ).toBeLessThan(0.1);
-
-      const main = join(dir, "main.mkv");
-      const encoded = Bun.spawnSync([
-        ffmpeg!,
-        "-v",
-        "error",
-        ...buildArgs(source, main, 3, null, "h264", {
-          audioStreams: [0],
-          progress: "/dev/null",
-        }),
-      ]);
-      if (encoded.exitCode !== 0) console.error(encoded.stderr.toString());
-      expect(encoded.exitCode).toBe(0);
-
-      const output = join(dir, "out.mkv");
-      const merged = Bun.spawnSync(
-        chapterArgs(main, null, output, {
-          audios: 1,
-          tracks: [{ path: sub, title: late!.title }],
-        }),
-      );
-      if (merged.exitCode !== 0) console.error(merged.stderr.toString());
-      expect(merged.exitCode).toBe(0);
-
-      const probed = Bun.spawnSync([
-        ffprobe!,
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_type,codec_name:stream_tags=title",
-        "-of",
-        "json",
-        output,
-      ]);
-      const streams = (
-        JSON.parse(probed.stdout.toString()) as {
-          streams: {
-            codec_type: string;
-            codec_name: string;
-            tags?: { title?: string };
-          }[];
-        }
-      ).streams;
-      expect(streams.map((s) => s.codec_type)).toEqual([
-        "video",
-        "audio",
-        "audio",
-      ]);
-      expect(streams[2]!.codec_name).toBe("opus");
-      expect(streams[2]!.tags?.title).toBe("副音声");
-      // 副音声は 20 秒目から現れるが、0 秒から無音で埋めてあり、本編と同じ所で終わる
-      const times = packetTimes(ffprobe!, output, "a:1");
-      const mainTimes = packetTimes(ffprobe!, output, "a:0");
-      expect(times[0]!).toBeLessThan(0.05);
-      expect(Math.abs(times.at(-1)! - mainTimes.at(-1)!)).toBeLessThan(0.1);
+      const prepared = await prepareLateFrom(source, true);
+      expect(prepared?.reencodeFailed).toBe(true);
+      expect(prepared?.tracks).toHaveLength(2);
     } finally {
-      config.ffmpeg = saved.ffmpeg;
-      config.ffprobe = saved.ffprobe;
+      config.ffmpeg = saved;
     }
-  },
-  120_000,
-);
+  });
+
+  test("壊れた 1 フレームを無音に置き換えても reencodeFailed は false", async () => {
+    const good = splitAdtsFrames(DUAL)[0]!;
+    const broken = new Uint8Array(good);
+    broken.fill(0, 7);
+    const source = lateSource(concatBytes([good, broken]), BASE);
+    const prepared = await prepareLateFrom(source, true);
+    expect(prepared?.reencodeFailed).toBe(false);
+    expect(prepared?.replacedAll).toBe(false);
+    expect(prepared?.tracks).toHaveLength(2);
+  });
+
+  test("書いたフレームがすべて無音への置き換えなら replacedAll を立てる", async () => {
+    const broken = new Uint8Array(splitAdtsFrames(DUAL)[0]!);
+    broken.fill(0xff, 7);
+    const source = lateSource(broken, BASE);
+    const prepared = await prepareLateFrom(source, true);
+    expect(prepared).toMatchObject({
+      reencodeFailed: false,
+      replacedAll: true,
+    });
+    expect(prepared?.tracks).toHaveLength(2);
+  });
+});
