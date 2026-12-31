@@ -4,7 +4,8 @@
 録画サーバ [denpa](https://github.com/danything/denpa) の中で使っているものを切り出しました。
 
 - PSI (`psi`): パケットの切り出し、セクションの組み立て、PAT / PMT / SDT / NIT。衛星は、ネットワークにある全部の TS を載せた NIT と、ほかの TS の SDT もそろえて読む。ケーブルは SDT だけで局をそろえる。PMT の ES の data_component_id を並べる `pmtDataComponentIds`、Gガイドの値 `G_GUIDE_COMPONENT_ID` (0x000A)、PAT の transport_stream_id を読む `patTransportStreamId` もここ
-- 映像・音声の PES と ADTS を取り出す (`pes`)
+- 映像・音声の PES と ADTS を取り出す (`pes`、`pes-recording`)。AAC-LC のデュアルモノ (`channel_configuration = 0` の 2 つの `SCE`) を、デコードせずに 2 本のモノラル AAC に分ける (`aac`。`splitDualMonoAdtsMonoFrames`)。複数の `raw_data_block` を持つフレームは 1 ブロックずつ CRC 無しのフレームに分け、ブロックごとに `SCE` と `CPE` が混ざるフレーム、96 kHz などの対応するサンプリング周波数、CRC 付きのフレーム、TNS・PNS・パルスデータや各 `SCE` に 1 つ付いた SBR の `FIL` を含む `SCE` に対応する
+- LATM/LOAS から AAC のフレームと AudioSpecificConfig を取り出し、デュアルモノの左右の `SCE` に分ける (`latm`)。4K の放送 (MMT) の LATM は `channel_configuration = 0` (PCE) を受け付けない (`mmt-media`)。壊れたフレームの置き換えに使う無音の AAC-LC フレーム (`aac-silence`)
 - 番組表の EIT[p/f] と EIT[schedule] を、ジャンル・音声・拡張形式イベント・シリーズ記述子まで読む。放送の時刻 (TDT / TOT) もここ (`eit`)
 - ARIB STD-B24 の 8 単位符号 (JIS X 0213 の 1 面・2 面まで) と ARIB 外字を文字列にする (`aribtext`、`aribtext-gaiji`)
 - 字幕は STD-B24 の字幕文を、字の置き場所まで決めた JSON にする (`b24caption`、形式は `caption-text`)
@@ -13,7 +14,7 @@
 - 1 つの局だけを TS のまま抜き出す (`service-filter`)
 - 4K の放送 (MMT/TLV。ARIB STD-B32・B60) の土台として、TLV パケットの切り出し (`tlv`)、IP とヘッダー圧縮した IP から UDP の中身を取り出す処理 (`tlv-ip`)、MMTP のヘッダーとスクランブルの印、信号メッセージの分割と集約 (`mmtp`)
 - 4K の放送の表は、TLV-NIT・PLT・MPT・MH-SDT・MH-TOT (`mmt-si`)。局の一覧と、局ごとの CA_system_id (MPT のアクセス制御記述子) をそろえて読む `TlvServiceReader` もここ (TS の `psi` の `ServiceReader` に当たる)。番組表の MH-EIT は TS と同じ形式の番組にする (`mh-eit`)。1 つの局だけを TLV のまま抜き出す (`mmt-service-filter`)
-- 4K の放送の映像 (HEVC)・音声 (AAC)・字幕 (TTML) のアクセスユニットを、MPT の記述子から付けた PTS・DTS (90 kHz) と一緒に取り出す (`mmt-media`)。音声は LATM を外した AAC のフレームと AudioSpecificConfig、映像は NAL ユニットの並び。字幕の TTML は、TS の字幕と同じ形式 (字の置き場所まで決めた JSON) にする (`ttml`)。スクランブルの復号は無い
+- 4K の放送の映像 (HEVC)・音声 (AAC)・字幕 (TTML) のアクセスユニットを、MPT の記述子から付けた PTS・DTS (90 kHz) と一緒に取り出す (`mmt-media`)。音声は LATM を外した AAC のフレームと AudioSpecificConfig (`channel_configuration = 0` の PCE は受け付けない)、映像は NAL ユニットの並び。字幕の TTML は、TS の字幕と同じ形式 (字の置き場所まで決めた JSON) にする (`ttml`)。スクランブルの復号は無い
 - 録画の CM 検出。ffmpeg に足す出力の引数と出力の読み取り、局ロゴを覚えて当てる処理、CM の区間の決め方 (`cm-scan`・`logo-scan`・`logo-detect`・`logo-area`・`cm-decide`。下の「CM 検出」)
 - 試験用の TS (PSI・EIT・字幕・カルーセル・映像と音声) を組み立てる (`synth`、`synth-caption`、`synth-av`)
 - 試験用の TLV (TLV・IP・MMTP・MMT-SI と、MPU の中身・時刻の記述子・LATM) を組み立てる (`synth-mmt`)。本物の HEVC と AAC を時刻を進めて流し続ける (`synth-mmt-av`)

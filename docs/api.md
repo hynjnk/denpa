@@ -375,7 +375,7 @@ PMT に N 本目の音声が無ければ、音声無しでエンコードしま�
   録画中・エンコードが終わる前は `chase` (下) で観る
 - `chase` は追っかけ再生のエンドポイント。元の TS がある間だけ入り、無ければ `null`。「エンコードしない」録画は置き場の TS が元の TS で、`files` の `ts` と `chase` の両方が入ります。前のバージョンは `encoded` (`codec` が `mpeg2`) として並べ、`chase` は `null` でした (`file?source=encoded` はもう 404)
 - `audios` は放送の音声の構成 ([上記](#音声の一覧-audios))。追っかけの `?audio=<id>` に渡します。エンコードしたもの (`files`) は
-  デュアルモノを左右 2 本に割ってあるなど作りが違うので、そちらの音声は再生側のトラックの切り替えで選んでください
+  デュアルモノを主音声・副音声のモノラル AAC 2 本に分けてあり、ステレオ区間はモノラルに下げた同じ音を 2 本とも入れます。作りが違うので、そちらの音声は再生側のトラック切り替えで選んでください
 - `cmReliable` は CM 飛ばしを観はじめに入れてよいか (画面と同じ決め方)。ロゴで CM を見分けられなかった
   録画は無音だけで当てていて外れやすいので `false`。そのときはオフで始め、押せばオンにする
 
@@ -520,7 +520,7 @@ PMT に N 本目の音声が無ければ、音声無しでエンコードしま�
       "codec": "av1",
       "way": "file",
       "source": "encoded",
-      "codecs": "av01.0.08M.08,opus"
+      "codecs": "av01.0.08M.08,mp4a.40.2"
     },
     { "codec": "h264", "way": "stream", "codecs": "avc1.640029,mp4a.40.2" },
     { "codec": "av1", "way": "stream", "codecs": "av01.0.08M.08,Opus" },
@@ -535,7 +535,7 @@ PMT に N 本目の音声が無ければ、音声無しでエンコードしま�
   (エンコード済みが無い録画)。`duration`・下の `from`・ストリームの時刻・字幕 (`captions.json`)・チャプターはどれもこれで数えます
 - `offers` の `way` は次の 3 つ
   - `file` … エンコード済みのファイルそのまま (`api/recordings/<id>/file?source=<source>`。`source` は `encoded` / `hevc` / `alt`)。`codecs` は入れ物の中身 (読めなければ無い。H.265 は `hvc1.…`)
-  - `stream` … `stream?codec=<codec>` で fragmented MP4。`codecs` は MP4 の中身。MP4 の Opus は大文字の `Opus` (MP4 の中の名前。Safari は小文字の `opus` を受け取らない)。`file` は Matroska・WebM なので小文字の `opus`。エンコード済みと同じコーデックなら詰め替えるだけ
+  - `stream` … `stream?codec=<codec>` で fragmented MP4。`codecs` は MP4 の中身。MP4 の Opus は大文字の `Opus` (MP4 の中の名前。Safari は小文字の `opus` を受け取らない)。録画の音声は AAC を写す (`mp4a.40.2`) が、Opus が入った Matroska・WebM の `file` は小文字の `opus`。AV1 の変換ストリームは Opus にする。エンコード済みと同じコーデックなら詰め替えるだけ
     (軽い)、違えばエンコード済み (無ければ元の TS) から変換します。
     **`hevc` の `stream` は詰め替えだけ**で、H.265 のエンコード済みがある録画にだけ出します (その場の変換では H.265 を作らない。`hvc1` と名乗り、音声は AAC)。
     4K の局の元の録画 (`.mmts`) だけの録画は、放送の HEVC と AAC の詰め替え (`hvc1.2.4.L153.B0,mp4a.40.2`。8K の録画は `hvc1.2.4.L183.B0` のように中身の codec) を出します。
