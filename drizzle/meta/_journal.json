@@ -463,6 +463,13 @@
       "when": 1798351682006,
       "tag": "0065_jikkyo-other-airings",
       "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "6",
+      "when": 1798735911448,
+      "tag": "0066_recordings-reservation-index",
+      "breakpoints": true
     }
   ]
 }

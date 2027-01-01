@@ -3,6 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { sql, type SQL } from "drizzle-orm";
+
 /**
  * サイト全体の検索 (`/search`)。番組表・録画・予約・ルールを同じ読み方で探す
  * (空白で区切った語をすべて含む。全角/半角・大文字/小文字は揃えて比べる)
@@ -88,7 +90,7 @@ function recording(
       service_name: "ＴＯＫＹＯ　ＭＸ１",
       name: fields.name,
       series: fields.series ?? "",
-      start_at: now() - 2 * HOUR - id,
+      start_at: now() - 2 * HOUR - id * 60_000,
       end_at: now() - HOUR,
       ts_path: `/media/raw/${id}.ts`,
       finished_at: now() - HOUR,
@@ -138,7 +140,50 @@ describe("件数を SQL で数えてよい言葉", () => {
   test("外字に寄せた字が絡まず、まるごと GLOB に掛けられる言葉だけ", () => {
     expect(exact(searchWords("テストアニメ ニュース"))).toBe(true);
     expect(exact(searchWords("吉野家"))).toBe(false);
+    expect(exact(searchWords("無"))).toBe(false);
+    expect(exact(searchWords("[無]"))).toBe(false);
     expect(exact([])).toBe(false);
+  });
+});
+
+describe("続きのページの索引", () => {
+  /** `EXPLAIN QUERY PLAN` の各行をつなぐ */
+  function planOf(query: SQL): string {
+    return orm()
+      .all<{ detail: string }>(sql`EXPLAIN QUERY PLAN ${query}`)
+      .map((row) => row.detail)
+      .join("\n");
+  }
+
+  test("番組表の続きのページは、行の値の組で索引を使う", () => {
+    const detail = planOf(sql`
+      SELECT programs.id
+      FROM programs
+      INNER JOIN services ON services.id = programs.service_id
+      WHERE programs.end_at > ${0}
+        AND services.hidden = 0
+        AND services.listed = 1
+        AND (programs.start_at, programs.id) > (${0}, ${0})
+      ORDER BY programs.start_at, programs.id
+      LIMIT 100
+    `);
+    expect(detail).toContain("SEARCH programs USING INDEX programs_time");
+    expect(detail).not.toContain("SCAN programs");
+  });
+
+  test("録画の続きのページは、行の値の組で索引を使う", () => {
+    const detail = planOf(sql`
+      SELECT recordings.id
+      FROM recordings
+      LEFT JOIN services ON services.id = recordings.service_id
+      WHERE recordings.deleted_at IS NULL
+        AND (recordings.start_at, recordings.id) < (${0}, ${0})
+      ORDER BY recordings.start_at DESC, recordings.id DESC
+      LIMIT 100
+    `);
+    expect(detail).toContain("SEARCH recordings USING INDEX recordings_start");
+    expect(detail).not.toContain("SCAN recordings");
+    expect(detail).not.toContain("MULTI-INDEX");
   });
 });
 
@@ -265,6 +310,106 @@ describe("これからの放送", () => {
     expect(row?.reservation_state).toBe("recording");
   });
 
+  test("外字に寄せた字を含む言葉でも件数・並び・予約の状態が当たる", () => {
+    program(1, "🈚の番組", HOUR);
+    program(2, "[無]の番組", 2 * HOUR);
+    program(3, "無縁の番組", 3 * HOUR);
+    program(4, "ニュース", 4 * HOUR);
+    const start = now();
+    const addReservation = (programId: number, startedAt: number | null) =>
+      orm()
+        .insert(reservations)
+        .values({
+          program_id: programId,
+          service_id: SERVICE,
+          name: `予約 ${programId}`,
+          start_at: start,
+          end_at: start + HOUR,
+          manual: true,
+          started_at: startedAt,
+          created_at: start,
+          updated_at: start,
+        })
+        .returning({ id: reservations.id })
+        .get().id;
+    const addRecording = (
+      programId: number,
+      reservationId: number,
+      finished: boolean,
+    ) =>
+      orm()
+        .insert(recordings)
+        .values({
+          program_id: programId,
+          reservation_id: reservationId,
+          service_id: SERVICE,
+          service_name: "ＴＯＫＹＯ　ＭＸ１",
+          name: "録画",
+          start_at: start,
+          end_at: start + HOUR,
+          ts_path: `/media/raw/${programId}.ts`,
+          finished_at: finished ? start : null,
+          created_at: start,
+          updated_at: start,
+        })
+        .run();
+
+    const scheduled = addReservation(1, null);
+    const done = addReservation(2, start - 2 * HOUR);
+    addRecording(2, done, true);
+    const recording = addReservation(3, start - HOUR / 2);
+    addRecording(3, recording, false);
+
+    const found = searchPrograms("無", { limit: 10, count: true });
+    expect(found.total).toBe(3);
+    expect(found.more).toBe(false);
+    expect(found.rows.map((row) => row.id)).toEqual([1, 2, 3]);
+    expect(found.rows.map((row) => row.reservation_id)).toEqual([
+      scheduled,
+      done,
+      recording,
+    ]);
+    expect(found.rows.map((row) => row.reservation_state)).toEqual([
+      "scheduled",
+      "done",
+      "recording",
+    ]);
+    expect(found.rows.map((row) => row.service_name)).toEqual([
+      "ＴＯＫＹＯ　ＭＸ１",
+      "ＴＯＫＹＯ　ＭＸ１",
+      "ＴＯＫＹＯ　ＭＸ１",
+    ]);
+
+    const page = searchPrograms("無", { limit: 2, count: true });
+    expect(page.total).toBe(3);
+    expect(page.more).toBe(true);
+    expect(page.rows.map((row) => row.id)).toEqual([1, 2]);
+
+    const preview = searchPrograms("無", { limit: 2 });
+    expect(preview.total).toBe(3);
+    expect(preview.more).toBe(true);
+    expect(preview.rows.map((row) => row.id)).toEqual([1, 2]);
+
+    const bracket = searchPrograms("[無]", { limit: 10, count: true });
+    expect(bracket.total).toBe(2);
+    expect(bracket.more).toBe(false);
+    expect(bracket.rows.map((row) => row.id)).toEqual([1, 2]);
+  });
+
+  test("前絞りが効かない言葉でも、1 ページを超えた続きを重複なく読む", () => {
+    for (let i = 1; i <= 70; i++) program(i, `番組 ${i}`, i * 60_000);
+    program(71, "🈚の番組", 71 * 60_000);
+    program(72, "無の番組", 72 * 60_000);
+    const found = searchPrograms("無", { limit: 1 });
+    expect(found.total).toBe(2);
+    expect(found.more).toBe(true);
+    expect(found.rows.map((row) => row.id)).toEqual([71]);
+    const countedAll = searchPrograms("無", { limit: 1, count: true });
+    expect(countedAll.total).toBe(2);
+    expect(countedAll.more).toBe(true);
+    expect(countedAll.rows.map((row) => row.id)).toEqual([71]);
+  });
+
   test("空の言葉では何も探さない", () => {
     program(1, "テストアニメ", HOUR);
     expect(searchPrograms("  ", { limit: 10, count: true })).toEqual({
@@ -293,6 +438,16 @@ describe("録画", () => {
       searchRecordings("テストアニメ", { limit: 10, count: true }).rows[0]
         ?.has_file,
     ).toBe(true);
+  });
+
+  test("外字に寄せた字を含む言葉でも件数と並びが当たる", () => {
+    recording(1, { name: "🈚の録画" });
+    recording(2, { name: "[無]の録画" });
+    recording(3, { name: "ニュース" });
+    const found = searchRecordings("無", { limit: 10, count: true });
+    expect(found.total).toBe(2);
+    expect(found.more).toBe(false);
+    expect(found.rows.map((row) => row.id)).toEqual([1, 2]);
   });
 });
 
@@ -345,5 +500,46 @@ describe("予約とルール", () => {
       ),
     ).toEqual(["アニメ枠"]);
     expect(searchRules("アニメ枠", { limit: 10, count: true }).total).toBe(1);
+  });
+
+  test("外字に寄せた字を含む言葉でも予約に当たり、録画中と出す", () => {
+    const start = now() + HOUR;
+    const reservation = orm()
+      .insert(reservations)
+      .values({
+        program_id: 10,
+        service_id: SERVICE,
+        name: "🈚の予約",
+        start_at: start,
+        end_at: start + HOUR,
+        manual: true,
+        started_at: start - HOUR,
+        created_at: start,
+        updated_at: start,
+      })
+      .returning({ id: reservations.id })
+      .get();
+    const rec = orm()
+      .insert(recordings)
+      .values({
+        program_id: 10,
+        reservation_id: reservation.id,
+        service_id: SERVICE,
+        service_name: "ＴＯＫＹＯ　ＭＸ１",
+        name: "🈚の録画",
+        start_at: start,
+        end_at: start + HOUR,
+        ts_path: "/media/raw/10.ts",
+        created_at: start,
+        updated_at: start,
+      })
+      .returning({ id: recordings.id })
+      .get();
+    const found = searchReservations("無", { limit: 10, count: true });
+    expect(found.total).toBe(1);
+    expect(found.more).toBe(false);
+    expect(found.rows[0]?.id).toBe(reservation.id);
+    expect(found.rows[0]?.state).toBe("recording");
+    expect(found.rows[0]?.recording_id).toBe(rec.id);
   });
 });

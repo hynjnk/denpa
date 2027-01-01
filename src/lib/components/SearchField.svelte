@@ -21,7 +21,8 @@
    * **打つそばから候補か結果を出す。** 結果の画面の外 (`live` でない) では、少し待ってから `/api/search` に問い合わせ、
    * 欄の下に節ごとの候補を出す (combobox と listbox の形。↑/↓ で選び、Enter で開く。何も選んでいなければ
    * Enter で結果の画面。Esc で閉じる)。結果の画面 (`live`) では候補を出さず、打つそばから結果の画面そのものを
-   * 出し直す (履歴は積まずに置き換える)。どちらも、言葉が変わったら送りかけの問い合わせを止める
+   * 出し直す (履歴は積まずに置き換える)。どちらも、言葉が変わったら送りかけの問い合わせを止める。
+   * 日本語入力の変換中は問い合わせず、確定してから探す
    */
   let {
     value = "",
@@ -69,6 +70,8 @@
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | null = null;
+  /** 日本語入力の変換中か。確定前の文字 (「む」「むり」など) では問い合わせず、確定した文字 (「無」など) で問い合わせる */
+  let composing = false;
 
   function cancel(): void {
     clearTimeout(timer);
@@ -112,9 +115,10 @@
     }
   }
 
-  function oninput(): void {
+  /** 少し待ってから問い合わせる (結果の画面では画面を出し直す) */
+  function schedule(value: string): void {
     cancel();
-    const q = typed.trim();
+    const q = value.trim();
     if (live) {
       timer = setTimeout(() => {
         sent = q;
@@ -137,6 +141,31 @@
     timer = setTimeout(() => void suggest(q), DELAY);
   }
 
+  function oninput(event?: Event): void {
+    if (
+      composing ||
+      (event as { isComposing?: boolean } | undefined)?.isComposing === true
+    )
+      return;
+    schedule((event?.currentTarget as HTMLInputElement | null)?.value ?? typed);
+  }
+
+  /** 変換を始めたら、待っている問い合わせも止める */
+  function oncompositionstart(): void {
+    composing = true;
+    active = -1;
+    cancel();
+  }
+
+  /** 変換を終えたら、確定した文字 (「無」など) でいつもの検索を始める */
+  function oncompositionend(event: CompositionEvent): void {
+    const wasComposing = composing;
+    composing = false;
+    const value = (event.currentTarget as HTMLInputElement).value;
+    if (typed !== value) typed = value;
+    if (wasComposing) schedule(value);
+  }
+
   function hrefAt(index: number): string {
     return index === allIndex
       ? resultsHref(answered || typed.trim())
@@ -151,7 +180,8 @@
   }
 
   function onkeydown(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    // 変換中の Enter や Esc を扱わない (Safari は isComposing を落とすので keyCode 229 も見る)
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       // 待っている候補も止める (閉じたあとに届くと、また開く)
       if (!live) cancel();
@@ -188,6 +218,7 @@
 
   /** 送るとき (Enter で何も選んでいない) は、待っている候補を止めて閉じる */
   function onsubmit(): void {
+    composing = false;
     cancel();
     close();
     if (live) sent = typed.trim();
@@ -198,14 +229,21 @@
    * 結果の画面でこの欄が自分で出し直す `goto` でも呼ばれるが、そのときはもうタイマーが鳴り終えていて、
    * 結果の画面では候補を問い合わせない (`controller` が無い) ので、止めるものが無い。移る途中で打ち直した分は、そのあと新しく待つ
    */
-  beforeNavigate(cancel);
+  beforeNavigate(() => {
+    composing = false;
+    cancel();
+  });
   // 画面を移ったら閉じる (候補から選んだあと・ブラウザの戻る)
-  afterNavigate(() => close());
+  afterNavigate(() => {
+    composing = false;
+    close();
+  });
 </script>
 
 <div
   class="search-wrap"
   onfocusin={() => {
+    composing = false;
     focused = true;
     if (!live && typed.trim() !== "" && (groups.length > 0 || answered !== ""))
       open = true;
@@ -214,6 +252,7 @@
     // 候補の中へ移っただけなら閉じない
     if (event.currentTarget.contains(event.relatedTarget as Node | null))
       return;
+    composing = false;
     focused = false;
     close();
   }}
@@ -233,6 +272,8 @@
       name="q"
       bind:value={typed}
       {oninput}
+      {oncompositionstart}
+      {oncompositionend}
       {onkeydown}
       role="combobox"
       aria-expanded={open}

@@ -105,6 +105,32 @@ describe("schema.ts と drizzle/", () => {
     expect(row?.sql).toContain("USING fts5");
   });
 
+  test("予約で録った録画を引く索引があり、EXPLAIN QUERY PLAN が使う", () => {
+    const db = migrated();
+    const indexes = db.query("PRAGMA index_list('recordings')").all() as {
+      name: string;
+    }[];
+    expect(indexes.map((index) => index.name)).toContain(
+      "recordings_reservation",
+    );
+    const columns = db
+      .query("PRAGMA index_info('recordings_reservation')")
+      .all() as { name: string }[];
+    expect(columns.map((column) => column.name)).toEqual([
+      "reservation_id",
+      "id",
+    ]);
+    const plan = db
+      .query(
+        `EXPLAIN QUERY PLAN
+           SELECT id FROM recordings WHERE reservation_id = 1 ORDER BY id DESC LIMIT 1`,
+      )
+      .all() as { detail: string }[];
+    expect(plan.map((row) => row.detail).join("\n")).toContain(
+      "recordings_reservation",
+    );
+  });
+
   for (const table of defined) {
     const name = getTableName(table);
     test(`${name} の列が同じ (db:generate を忘れていない)`, () => {

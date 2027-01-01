@@ -52,7 +52,8 @@ import { searchable } from "./title";
  * **要るぶんだけ読む。** 当たった行を全部読んでから切ると、1 字の言葉 (番組表の何千行に当たる) でも
  * 打つたびに全部を読む。並べた順に少しずつ読み (`gather`)、上限に 1 つ足したぶんが揃ったら止める。
  * 件数が要るとき (結果の画面) は `count(*)` で数える。SQL の絞り込みが JS の当て方と同じになる言葉 (`exact`)
- * なら行を読まずに数え、そうでない言葉 (外字に寄せた字を含む) だけ全部読んで数える
+ * なら行を読まずに数え、そうでない言葉 (外字に寄せた字を含む) だけ少しずつ全部読んで数える
+ * (持つ行は上限のぶんだけ)
  */
 
 /** 探す言葉の長さの上限 (文字数)。番組名を丸ごと貼っても収まり、打つたびに長い言葉で 4 つの節を引かせない */
@@ -129,39 +130,60 @@ interface SearchOptions {
   count?: boolean;
 }
 
+/** 全部読むとき (件数を数えるとき) の 1 ページの行数。全部を 1 回で読まず、メモリに置かない */
+const ALL_PAGE = 2000;
+
 /**
- * 並べた順に少しずつ読み、`keep` に当たったものを `want` 件まで集める
+ * 並べた順に少しずつ読み、`keep` に当たった行を `want` 件まで持ち、当たった数を数える。
+ * 続きは前のページの最後の行 (`cursor`) から読む。OFFSET は後ろへ行くほど遅くなるので使わない。
+ * `all` なら最後まで読んで当たった数を数える (持つ行は `want` 件まで)。
+ * `all` でなければ `want` 件が揃ったところで止める
  */
-function gather<T>(
-  page: (offset: number, size: number) => T[],
+function gather<T, C>(
+  page: (after: C | null, size: number) => T[],
   keep: (row: T) => boolean,
   want: number,
-): T[] {
-  const size = Number.isFinite(want) ? Math.max(64, want * 4) : 2000;
-  const found: T[] = [];
-  for (let offset = 0; ; offset += size) {
-    const rows = page(offset, size);
-    for (const row of rows) {
-      if (keep(row)) found.push(row);
-      if (found.length >= want) return found;
+  all: boolean,
+  cursor: (row: T) => C,
+): { rows: T[]; total: number } {
+  const rows: T[] = [];
+  let total = 0;
+  const size = all ? ALL_PAGE : Math.max(64, want * 4);
+  let after: C | null = null;
+  for (;;) {
+    const batch = page(after, size);
+    for (const row of batch) {
+      if (!keep(row)) continue;
+      total++;
+      if (rows.length < want) rows.push(row);
+      if (!all && rows.length >= want) return { rows, total };
     }
-    if (rows.length < size) return found;
+    if (batch.length < size) break;
+    after = cursor(batch.at(-1)!);
   }
+  return { rows, total };
 }
 
 /** `gather` と件数から節を組む */
-function section<T>(
+function section<T, C>(
   words: string[],
   options: SearchOptions,
-  page: (offset: number, size: number) => T[],
+  page: (after: C | null, size: number) => T[],
   keep: (row: T) => boolean,
   countAll: () => number,
+  cursor: (row: T) => C,
 ): Section<T> {
   const { limit, count = false } = options;
-  // 外字に寄せた字を含む言葉は SQL で数えられないので、全部読んで数える (めったに無い)
+  // 外字に寄せた字を含む言葉は SQL で数えられないので、少しずつ全部読んで数える (めったに無い)
   const all = count && !exact(words);
-  const found = gather(page, keep, all ? Number.POSITIVE_INFINITY : limit + 1);
-  const total = !count || all ? found.length : countAll();
+  const { rows: found, total: read } = gather(
+    page,
+    keep,
+    all ? limit : limit + 1,
+    all,
+    cursor,
+  );
+  const total = !count || all ? read : countAll();
   return {
     total,
     rows: found.slice(0, limit),
@@ -172,13 +194,8 @@ function section<T>(
 /** 件数を数える (`count(*)`) */
 const counted = (row: { n: number } | undefined): number => Number(row?.n ?? 0);
 
-/**
- * **これからの放送の行** (番組表の番組と、立っている予約)。検索の結果と、人気の番組の節 (`ranking.ts`) で同じ形にする。
- * 大きな欄 (音声・映像・拡張の説明) は読まない。`service_type`・`service_sid` (局の service_id) は画面に渡す前に外す (`withoutService`)
- */
-export function programRows(where: SQL | undefined) {
-  const r = alias(reservations, "r");
-  const rec = alias(recordings, "rec");
+/** 番組表の大きな欄 (音声・映像・拡張の説明) を除いた列 */
+function lightProgramColumns() {
   const {
     audios: _a,
     video_type: _v,
@@ -186,9 +203,19 @@ export function programRows(where: SQL | undefined) {
     extended: _e,
     ...light
   } = getTableColumns(programs);
+  return light;
+}
+
+/**
+ * **これからの放送の行** (番組表の番組と、立っている予約)。検索の結果と、人気の番組の節 (`ranking.ts`) で同じ形にする。
+ * 大きな欄 (音声・映像・拡張の説明) は読まない。`service_type`・`service_sid` (局の service_id) は画面に渡す前に外す (`withoutService`)
+ */
+export function programRows(where: SQL | undefined) {
+  const r = alias(reservations, "r");
+  const rec = alias(recordings, "rec");
   return orm()
     .select({
-      ...light,
+      ...lightProgramColumns(),
       service_name: services.name,
       service_type: services.type,
       service_sid: services.service_id,
@@ -205,6 +232,51 @@ export function programRows(where: SQL | undefined) {
     )
     .leftJoin(rec, eq(rec.id, latestReservationRecordingId(r.id)))
     .where(where);
+}
+
+type ProgramCursor = { start_at: number; id: number };
+type RecordingCursor = { start_at: number; id: number };
+type ReservationCursor = { start_at: number; id: number };
+
+/*
+ * 続きのページは行の値の組 (`(start_at, id)`) で絞る。SQLite が索引で位置を取れる書き方で、
+ * 条件を `OR` に開くと続きのページで走査になる
+ */
+
+/** 番組の予約と予約の状態。結果に返す番組のぶんだけ引く */
+function programReservations(
+  programIds: number[],
+): Map<
+  number,
+  { reservation_id: number; reservation_state: ReservationState | null }
+> {
+  if (programIds.length === 0) return new Map();
+  const r = alias(reservations, "r");
+  const rec = alias(recordings, "rec");
+  const rows = orm()
+    .select({
+      program_id: r.program_id,
+      reservation_id: r.id,
+      reservation_state: reservationState(r, rec),
+    })
+    .from(r)
+    .leftJoin(rec, eq(rec.id, latestReservationRecordingId(r.id)))
+    .where(
+      and(inArray(r.program_id, programIds), inArray(r.state, HELD_STATES)),
+    )
+    .all();
+  return new Map<
+    number,
+    { reservation_id: number; reservation_state: ReservationState | null }
+  >(
+    rows.map((row) => [
+      row.program_id,
+      {
+        reservation_id: row.reservation_id,
+        reservation_state: row.reservation_state,
+      },
+    ]),
+  );
 }
 
 /**
@@ -241,14 +313,33 @@ export function searchPrograms(q: string, options: SearchOptions) {
     shownServices(),
     narrow(words, [programs.name, programs.description]),
   );
-  const page = (offset: number, size: number) =>
-    words.length === 0
-      ? []
-      : programRows(where)
-          .orderBy(programs.start_at, programs.id)
-          .limit(size)
-          .offset(offset)
-          .all();
+  const page = (after: ProgramCursor | null, size: number) => {
+    if (words.length === 0) return [];
+    /*
+     * 予約と録画は、当たった行にだけ最後に付ける (`programReservations`)。
+     * 先に付けると、JS で条件に当たらない行や、結果に返さない行についても録画を引くことになる
+     */
+    const query = orm()
+      .select({
+        ...lightProgramColumns(),
+        service_name: services.name,
+        service_type: services.type,
+        service_sid: services.service_id,
+        has_logo: services.has_logo,
+      })
+      .from(programs)
+      .innerJoin(services, eq(services.id, programs.service_id))
+      .where(
+        and(
+          where,
+          after === null
+            ? undefined
+            : sql`(${programs.start_at}, ${programs.id}) > (${after.start_at}, ${after.id})`,
+        ),
+      )
+      .orderBy(programs.start_at, programs.id);
+    return query.limit(size).all();
+  };
   const result = section(
     words,
     options,
@@ -270,10 +361,21 @@ export function searchPrograms(q: string, options: SearchOptions) {
           .where(where)
           .get(),
       ),
+    (row) => ({ start_at: row.start_at, id: row.id }),
+  );
+  const reservationsByProgram = programReservations(
+    result.rows.map((row) => row.id),
   );
   return {
     ...result,
-    rows: result.rows.map(withoutService),
+    rows: result.rows.map((row) => {
+      const reservation = reservationsByProgram.get(row.id);
+      return withoutService({
+        ...row,
+        reservation_id: reservation?.reservation_id ?? null,
+        reservation_state: reservation?.reservation_state ?? null,
+      });
+    }),
   };
 }
 
@@ -298,38 +400,43 @@ export function searchRecordings(q: string, options: SearchOptions) {
       recordings.service_name,
     ]),
   );
-  const page = (offset: number, size: number) =>
-    words.length === 0
-      ? []
-      : orm()
-          .select({
-            id: recordings.id,
-            program_id: recordings.program_id,
-            name: recordings.name,
-            series: recordings.series,
-            subtitle: recordings.subtitle,
-            description: recordings.description,
-            service_id: recordings.service_id,
-            service_name: recordings.service_name,
-            start_at: recordings.start_at,
-            end_at: recordings.end_at,
-            duration_ms: recordings.duration_ms,
-            state: recordings.state,
-            finished_at: recordings.finished_at,
-            ts_path: recordings.ts_path,
-            library_path: recordings.library_path,
-            watched_at: recordings.watched_at,
-            has_logo: services.has_logo,
-            // エンコード中か。動いている間は削除を出さない (ホームの行と同じ。裏の ffmpeg が元の TS を読んでいる)
-            job_id: activeEncodeJobId(recordings.id),
-          })
-          .from(recordings)
-          .leftJoin(services, eq(services.id, recordings.service_id))
-          .where(where)
-          .orderBy(desc(recordings.start_at), desc(recordings.id))
-          .limit(size)
-          .offset(offset)
-          .all();
+  const page = (after: RecordingCursor | null, size: number) => {
+    if (words.length === 0) return [];
+    const query = orm()
+      .select({
+        id: recordings.id,
+        program_id: recordings.program_id,
+        name: recordings.name,
+        series: recordings.series,
+        subtitle: recordings.subtitle,
+        description: recordings.description,
+        service_id: recordings.service_id,
+        service_name: recordings.service_name,
+        start_at: recordings.start_at,
+        end_at: recordings.end_at,
+        duration_ms: recordings.duration_ms,
+        state: recordings.state,
+        finished_at: recordings.finished_at,
+        ts_path: recordings.ts_path,
+        library_path: recordings.library_path,
+        watched_at: recordings.watched_at,
+        has_logo: services.has_logo,
+        // エンコード中か。動いている間は削除を出さない (ホームの行と同じ。裏の ffmpeg が元の TS を読んでいる)
+        job_id: activeEncodeJobId(recordings.id),
+      })
+      .from(recordings)
+      .leftJoin(services, eq(services.id, recordings.service_id))
+      .where(
+        and(
+          where,
+          after === null
+            ? undefined
+            : sql`(${recordings.start_at}, ${recordings.id}) < (${after.start_at}, ${after.id})`,
+        ),
+      )
+      .orderBy(desc(recordings.start_at), desc(recordings.id));
+    return query.limit(size).all();
+  };
   const result = section(
     words,
     options,
@@ -344,6 +451,7 @@ export function searchRecordings(q: string, options: SearchOptions) {
           .where(where)
           .get(),
       ),
+    (row) => ({ start_at: row.start_at, id: row.id }),
   );
   // 配信は library_path ?? ts_path を返す。どちらも無ければ観られない (パスそのものは画面に渡さない)
   return {
@@ -374,37 +482,42 @@ export function searchReservations(q: string, options: SearchOptions) {
     narrow(words, [r.name, services.name]),
   );
   const latest = latestReservationRecordingId(r.id);
-  const page = (offset: number, size: number) =>
-    words.length === 0
-      ? []
-      : orm()
-          .select({
-            id: r.id,
-            program_id: r.program_id,
-            name: r.name,
-            description: r.description,
-            service_id: r.service_id,
-            service_name: services.name,
-            has_logo: services.has_logo,
-            start_at: r.start_at,
-            end_at: r.end_at,
-            manual: r.manual,
-            rule_id: r.rule_id,
-            rule_name: ruleTable.name,
-            state: reservationState(r, rec),
-            recording_id: sql<
-              number | null
-            >`CASE WHEN ${rec.state} = 'recording' THEN ${rec.id} END`,
-          })
-          .from(r)
-          .innerJoin(services, eq(services.id, r.service_id))
-          .leftJoin(ruleTable, eq(ruleTable.id, r.rule_id))
-          .leftJoin(rec, eq(rec.id, latest))
-          .where(where)
-          .orderBy(r.start_at, r.id)
-          .limit(size)
-          .offset(offset)
-          .all();
+  const page = (after: ReservationCursor | null, size: number) => {
+    if (words.length === 0) return [];
+    const query = orm()
+      .select({
+        id: r.id,
+        program_id: r.program_id,
+        name: r.name,
+        description: r.description,
+        service_id: r.service_id,
+        service_name: services.name,
+        has_logo: services.has_logo,
+        start_at: r.start_at,
+        end_at: r.end_at,
+        manual: r.manual,
+        rule_id: r.rule_id,
+        rule_name: ruleTable.name,
+        state: reservationState(r, rec),
+        recording_id: sql<
+          number | null
+        >`CASE WHEN ${rec.state} = 'recording' THEN ${rec.id} END`,
+      })
+      .from(r)
+      .innerJoin(services, eq(services.id, r.service_id))
+      .leftJoin(ruleTable, eq(ruleTable.id, r.rule_id))
+      .leftJoin(rec, eq(rec.id, latest))
+      .where(
+        and(
+          where,
+          after === null
+            ? undefined
+            : sql`(${r.start_at}, ${r.id}) > (${after.start_at}, ${after.id})`,
+        ),
+      )
+      .orderBy(r.start_at, r.id);
+    return query.limit(size).all();
+  };
   return section(
     words,
     options,
@@ -420,6 +533,7 @@ export function searchReservations(q: string, options: SearchOptions) {
           .where(where)
           .get(),
       ),
+    (row) => ({ start_at: row.start_at, id: row.id }),
   );
 }
 

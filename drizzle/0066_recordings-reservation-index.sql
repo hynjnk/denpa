@@ -1,0 +1,1 @@
+CREATE INDEX `recordings_reservation` ON `recordings` (`reservation_id`,`id`);

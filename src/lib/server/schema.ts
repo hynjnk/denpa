@@ -891,6 +891,8 @@ export const recordings = sqliteTable(
     index("recordings_program").on(t.program_id),
     // ルールの「前の回は録らない」は、当たった放送のシリーズ名で期間を切らずに引く (`rules.seriesEpisodes`)
     index("recordings_series").on(t.series),
+    // 予約で録れた直近の録画を引く (`latestReservationRecordingId`)。検索や番組表は予約の行ごとに引く
+    index("recordings_reservation").on(t.reservation_id, t.id),
   ],
 );
 
